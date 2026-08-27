@@ -195,25 +195,31 @@ create index if not exists idx_log_ot on ot_activity_log(ot_request_id);
 
 -- ============================================================
 -- FUNCTION: generate_ot_series
--- Transaction-safe unique series generator: OT-YYYYMMDD-CODE-00001
+-- Generates a short unique 5-character OT series code (e.g. "A3K9F").
+-- Uses uppercase letters + digits, excluding visually ambiguous characters
+-- (0, O, 1, I) so it's easy to read/write on printed forms. Retries on the
+-- rare chance of a collision against existing ot_requests.ot_series_no.
 -- ============================================================
-create or replace function generate_ot_series(p_warehouse_code text)
+create or replace function generate_ot_series(p_warehouse_code text default null)
 returns text
 language plpgsql
 security definer
 as $$
 declare
-  v_date date := current_date;
-  v_next integer;
+  v_chars text := 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; -- no 0/O/1/I
   v_series text;
+  v_exists boolean;
+  v_attempts integer := 0;
 begin
-  insert into ot_series_counters(warehouse_code, series_date, last_number)
-  values (p_warehouse_code, v_date, 1)
-  on conflict (warehouse_code, series_date)
-  do update set last_number = ot_series_counters.last_number + 1
-  returning last_number into v_next;
-
-  v_series := 'OT-' || to_char(v_date,'YYYYMMDD') || '-' || p_warehouse_code || '-' || lpad(v_next::text, 5, '0');
+  loop
+    v_series := '';
+    for i in 1..5 loop
+      v_series := v_series || substr(v_chars, floor(random() * length(v_chars) + 1)::int, 1);
+    end loop;
+    select exists(select 1 from ot_requests where ot_series_no = v_series) into v_exists;
+    v_attempts := v_attempts + 1;
+    exit when not v_exists or v_attempts > 20;
+  end loop;
   return v_series;
 end;
 $$;
@@ -1424,9 +1430,8 @@ async function submitOtRequest(){
     const rpc = await sb.rpc('generate_ot_series', { p_warehouse_code: wh.code });
     if(rpc.error){
       // Fallback client-side series (not collision-proof — apply the SQL function for production use)
-      const today = otDate.replaceAll('-','');
-      const { count } = await sb.from('ot_requests').select('id', {count:'exact', head:true}).eq('warehouse_id', wh.id).gte('created_at', new Date().toISOString().slice(0,10));
-      series = `OT-${today}-${wh.code}-${String((count||0)+1).padStart(5,'0')}`;
+      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I
+      series = Array.from({length:5}, ()=> chars[Math.floor(Math.random()*chars.length)]).join('');
     } else {
       series = rpc.data;
     }
