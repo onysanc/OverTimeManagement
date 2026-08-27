@@ -685,7 +685,7 @@ const SUPABASE_ANON_KEY = "sb_publishable_JyhLgL5WgMKw1vbTn1iWOQ__trGuH-G";
 /* Supabase Auth requires an email under the hood. Users sign in with a plain
    username (e.g. "AnthonySanchez") and the app maps it to a hidden internal
    address of the form  <username>@USERNAME_DOMAIN  — no real email needed. */
-const USERNAME_DOMAIN = "sysu.local";
+const USERNAME_DOMAIN = "sysu-ot.app";
 function usernameToEmail(u){ return u.trim().toLowerCase().replace(/\s+/g,'') + "@" + USERNAME_DOMAIN; }
 
 const sb = (SUPABASE_URL.startsWith("http"))
