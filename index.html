@@ -37,14 +37,14 @@ create table if not exists warehouses (
 -- ============================================================
 -- TABLE: user_profiles
 -- One row per authenticated user (id = auth.users.id).
--- role: ADMIN | REQUESTOR | SUPERVISOR | HR | PAYROLL
+-- role: ADMIN | APPROVER | REQUESTOR  (3 login types: Admin, Approver, Employee)
 -- ============================================================
 create table if not exists user_profiles (
   id uuid primary key references auth.users(id) on delete cascade,
   username text not null unique,
   full_name text not null,
   role text not null default 'REQUESTOR'
-       check (role in ('ADMIN','REQUESTOR','SUPERVISOR','HR','PAYROLL')),
+       check (role in ('ADMIN','APPROVER','REQUESTOR')),
   warehouse_id uuid references warehouses(id),
   employee_id uuid,
   is_active boolean not null default true,
@@ -71,6 +71,51 @@ create table if not exists employees (
   updated_at timestamptz not null default now()
 );
 create index if not exists idx_employees_warehouse on employees(warehouse_id);
+
+-- ============================================================
+-- TABLE: employee_approvers
+-- Admin-assigned mapping of which Approver user(s) can approve OT for a
+-- given employee. Max 2 approvers per employee, enforced by trigger below.
+-- ============================================================
+create table if not exists employee_approvers (
+  employee_id uuid not null references employees(id) on delete cascade,
+  approver_id uuid not null references auth.users(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (employee_id, approver_id)
+);
+create index if not exists idx_empappr_employee on employee_approvers(employee_id);
+create index if not exists idx_empappr_approver on employee_approvers(approver_id);
+
+create or replace function enforce_max_two_approvers()
+returns trigger
+language plpgsql
+as $$
+begin
+  if (select count(*) from employee_approvers where employee_id = new.employee_id) >= 2 then
+    raise exception 'An employee can have at most 2 assigned approvers.';
+  end if;
+  return new;
+end;
+$$;
+drop trigger if exists trg_max_two_approvers on employee_approvers;
+create trigger trg_max_two_approvers
+  before insert on employee_approvers
+  for each row execute function enforce_max_two_approvers();
+
+-- Now that employees exists, link user_profiles.employee_id to it
+-- (an Employee-role user is tied to exactly one employee record, used to
+-- auto-fill their name/department/etc. when they file an OT request).
+do $$
+begin
+  if not exists (
+    select 1 from information_schema.table_constraints
+    where constraint_name = 'user_profiles_employee_id_fkey'
+  ) then
+    alter table user_profiles
+      add constraint user_profiles_employee_id_fkey
+      foreign key (employee_id) references employees(id);
+  end if;
+end $$;
 
 -- ============================================================
 -- TABLE: ot_series_counters (per warehouse per day sequence)
@@ -214,6 +259,7 @@ alter table employees enable row level security;
 alter table user_profiles enable row level security;
 alter table ot_requests enable row level security;
 alter table ot_activity_log enable row level security;
+alter table employee_approvers enable row level security;
 
 -- Helper: read own profile
 create policy "profile self read" on user_profiles for select
@@ -238,13 +284,25 @@ create policy "employees admin update" on employees for update using
 -- HR/Payroll/Admin see all approved-stage-appropriate records.
 create policy "ot select own" on ot_requests for select using (
   created_by = auth.uid()
-  or exists (select 1 from user_profiles p where p.id = auth.uid() and p.role in ('ADMIN','HR','PAYROLL'))
-  or exists (select 1 from user_profiles p where p.id = auth.uid() and p.role = 'SUPERVISOR' and p.warehouse_id = ot_requests.warehouse_id)
+  or exists (select 1 from user_profiles p where p.id = auth.uid() and p.role = 'ADMIN')
+  or exists (select 1 from employee_approvers ea where ea.approver_id = auth.uid() and ea.employee_id = ot_requests.employee_id)
 );
 create policy "ot insert own" on ot_requests for insert with check (created_by = auth.uid());
 create policy "ot update permitted" on ot_requests for update using (
   created_by = auth.uid()
-  or exists (select 1 from user_profiles p where p.id = auth.uid() and p.role in ('ADMIN','HR','PAYROLL','SUPERVISOR'))
+  or exists (select 1 from user_profiles p where p.id = auth.uid() and p.role = 'ADMIN')
+  or exists (select 1 from employee_approvers ea where ea.approver_id = auth.uid() and ea.employee_id = ot_requests.employee_id)
+);
+
+create policy "empappr read" on employee_approvers for select using (
+  approver_id = auth.uid()
+  or exists (select 1 from user_profiles p where p.id = auth.uid() and p.role = 'ADMIN')
+);
+create policy "empappr admin write" on employee_approvers for insert with check (
+  exists (select 1 from user_profiles p where p.id = auth.uid() and p.role = 'ADMIN')
+);
+create policy "empappr admin delete" on employee_approvers for delete using (
+  exists (select 1 from user_profiles p where p.id = auth.uid() and p.role = 'ADMIN')
 );
 
 create policy "log select" on ot_activity_log for select using (auth.role() = 'authenticated');
@@ -700,11 +758,13 @@ const STATE = {
   profile: null,       // user_profiles row
   warehouses: [],
   employees: [],
+  approvers: [],
+  employeeApprovers: [],
   page: 'dashboard',
   charts: {},
 };
 
-const ROLE_LABELS = {ADMIN:'Administrator', REQUESTOR:'Requestor', SUPERVISOR:'Supervisor', HR:'HR', PAYROLL:'Payroll'};
+const ROLE_LABELS = {ADMIN:'Administrator', APPROVER:'Approver', REQUESTOR:'Employee'};
 
 const STATUS_BADGE = {
   'DRAFT':'badge-draft','SUBMITTED':'badge-submitted','PENDING APPROVAL':'badge-pending',
@@ -832,13 +892,17 @@ $('#logoutBtn').addEventListener('click', async ()=>{
 
 async function loadMasterData(){
   if(!sb) return;
-  const [{data:wh}, {data:emp}] = await Promise.all([
+  const [{data:wh}, {data:emp}, {data:appr}, {data:empAppr}] = await Promise.all([
     sb.from('warehouses').select('*').order('name'),
-    sb.from('employees').select('*').order('last_name')
+    sb.from('employees').select('*').order('last_name'),
+    sb.from('user_profiles').select('*').eq('role','APPROVER').order('full_name'),
+    sb.from('employee_approvers').select('*')
   ]);
   STATE.warehouses = wh || [];
   STATE.employees = emp || [];
-  if(STATE.profile.role==='SUPERVISOR' && STATE.profile.warehouse_id){
+  STATE.approvers = appr || [];
+  STATE.employeeApprovers = empAppr || [];
+  if(STATE.profile.role==='APPROVER' && STATE.profile.warehouse_id){
     const w = STATE.warehouses.find(x=>x.id===STATE.profile.warehouse_id);
     $('#whBadge').innerHTML = `<i class="fa-solid fa-warehouse"></i> ${esc(w?w.name:'Assigned Warehouse')}`;
   }
@@ -918,22 +982,22 @@ $('#setupForm').addEventListener('submit', async (e)=>{
    NAVIGATION / SIDEBAR
 ============================================================ */
 const NAV_SECTIONS = [
-  { items:[ {id:'dashboard', label:'Dashboard', icon:'fa-gauge-high', roles:['ADMIN','REQUESTOR','SUPERVISOR','HR','PAYROLL']} ] },
+  { items:[ {id:'dashboard', label:'Dashboard', icon:'fa-gauge-high', roles:['ADMIN','REQUESTOR','APPROVER']} ] },
   { label:'OT Management', items:[
-      {id:'newot', label:'New OT Request', icon:'fa-file-circle-plus', roles:['ADMIN','REQUESTOR','SUPERVISOR']},
-      {id:'otlist', label:'OT Requests', icon:'fa-list-check', roles:['ADMIN','REQUESTOR','SUPERVISOR','HR','PAYROLL']},
-      {id:'approval', label:'OT Approval', icon:'fa-stamp', roles:['ADMIN','SUPERVISOR']},
+      {id:'newot', label:'New OT Request', icon:'fa-file-circle-plus', roles:['ADMIN','REQUESTOR']},
+      {id:'otlist', label:'OT Requests', icon:'fa-list-check', roles:['ADMIN','REQUESTOR','APPROVER']},
+      {id:'approval', label:'OT Approval', icon:'fa-stamp', roles:['ADMIN','APPROVER']},
   ]},
   { label:'Master Data', items:[
       {id:'employees', label:'Employees', icon:'fa-users', roles:['ADMIN']},
       {id:'warehouses', label:'Warehouses', icon:'fa-warehouse', roles:['ADMIN']},
   ]},
   { label:'Processing', items:[
-      {id:'hr', label:'HR Endorsement', icon:'fa-file-shield', roles:['ADMIN','HR']},
-      {id:'payroll', label:'Payroll Processing', icon:'fa-money-check-dollar', roles:['ADMIN','PAYROLL']},
+      {id:'hr', label:'HR Endorsement', icon:'fa-file-shield', roles:['ADMIN','APPROVER']},
+      {id:'payroll', label:'Payroll Processing', icon:'fa-money-check-dollar', roles:['ADMIN','APPROVER']},
   ]},
   { label:'Reports', items:[
-      {id:'reports', label:'OT Reports', icon:'fa-chart-column', roles:['ADMIN','HR','PAYROLL','SUPERVISOR']},
+      {id:'reports', label:'OT Reports', icon:'fa-chart-column', roles:['ADMIN','APPROVER']},
   ]},
   { label:'Admin', items:[
       {id:'users', label:'User Management', icon:'fa-user-gear', roles:['ADMIN']},
@@ -1148,8 +1212,31 @@ function openEmployeeForm(id){
           <select id="fWh"><option value="">— Select —</option>${STATE.warehouses.map(w=>`<option value="${w.id}" ${emp?.warehouse_id===w.id?'selected':''}>${esc(w.name)}</option>`).join('')}</select>
         </div>
         <div class="field full"><label>Immediate Superior / Manager</label><input id="fMgr" value="${esc(emp?.manager_name||'')}"></div>
+        <div class="field full">
+          <label>Assigned Approver(s) — max 2</label>
+          ${STATE.approvers.length ? `
+            <div id="fApproverList" style="display:flex;flex-direction:column;gap:6px;max-height:150px;overflow-y:auto;border:1.5px solid var(--slate-200);border-radius:8px;padding:8px 10px;background:var(--slate-50);">
+              ${STATE.approvers.map(a=>{
+                const checked = emp ? STATE.employeeApprovers.some(ea=>ea.employee_id===emp.id && ea.approver_id===a.id) : false;
+                return `<label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:500;">
+                  <input type="checkbox" class="fApproverChk" value="${a.id}" ${checked?'checked':''}> ${esc(a.full_name)}
+                </label>`;
+              }).join('')}
+            </div>
+            <p style="font-size:11.5px;color:var(--slate-500);margin:6px 0 0;">Only these Approver(s) will see and act on this employee's OT requests.</p>
+          ` : `<p style="font-size:12px;color:var(--slate-500);">No Approver-role users exist yet. Create one in User Management first.</p>`}
+        </div>
       </div>`,
     footHtml: `<button class="btn btn-outline" onclick="closeModal()">Cancel</button><button class="btn btn-amber" id="saveEmpBtn">Save Employee</button>`
+  });
+  $all('.fApproverChk').forEach(chk=>{
+    chk.addEventListener('change', ()=>{
+      const checked = $all('.fApproverChk').filter(c=>c.checked);
+      if(checked.length > 2){
+        chk.checked = false;
+        toast('An employee can have at most 2 approvers.', 'error');
+      }
+    });
   });
   $('#saveEmpBtn').onclick = async ()=>{
     if(!requireSb()) return;
@@ -1160,12 +1247,28 @@ function openEmployeeForm(id){
       updated_at: new Date().toISOString()
     };
     if(!payload.employee_number || !payload.first_name || !payload.last_name){ toast('Employee number and name are required.','error'); return; }
+    const selectedApproverIds = $all('.fApproverChk').filter(c=>c.checked).map(c=>c.value);
+    if(selectedApproverIds.length > 2){ toast('An employee can have at most 2 approvers.','error'); return; }
     $('#saveEmpBtn').innerHTML = '<span class="loader"></span>';
     try{
-      let error;
+      let empId = emp?.id, error;
       if(emp){ ({error} = await sb.from('employees').update(payload).eq('id', emp.id)); }
-      else{ ({error} = await sb.from('employees').insert(payload)); }
+      else{ const res = await sb.from('employees').insert(payload).select().single(); error = res.error; empId = res.data?.id; }
       if(error) throw error;
+
+      // Sync employee_approvers: remove unselected, add newly selected
+      const existingIds = emp ? STATE.employeeApprovers.filter(ea=>ea.employee_id===emp.id).map(ea=>ea.approver_id) : [];
+      const toRemove = existingIds.filter(id=> !selectedApproverIds.includes(id));
+      const toAdd = selectedApproverIds.filter(id=> !existingIds.includes(id));
+      if(toRemove.length){
+        const { error: delErr } = await sb.from('employee_approvers').delete().eq('employee_id', empId).in('approver_id', toRemove);
+        if(delErr) throw delErr;
+      }
+      if(toAdd.length){
+        const { error: insErr } = await sb.from('employee_approvers').insert(toAdd.map(approver_id=>({ employee_id: empId, approver_id })));
+        if(insErr) throw insErr;
+      }
+
       await loadMasterData(); closeModal(); renderEmployees();
       toast('Employee saved.', 'success');
     }catch(e){ toast(friendlyError(e),'error'); $('#saveEmpBtn').textContent='Save Employee'; }
@@ -1222,6 +1325,10 @@ function openWarehouseForm(id){
 function renderNewOT(){
   const el = $('#pageContent');
   const activeEmployees = STATE.employees.filter(e=>e.is_active);
+  // Employee-role users file OT requests only for themselves — auto-fill and
+  // lock the employee picker from their linked user_profiles.employee_id.
+  const lockEmployee = STATE.profile.role === 'REQUESTOR' && !!STATE.profile.employee_id;
+  const myEmployee = lockEmployee ? STATE.employees.find(e=>e.id===STATE.profile.employee_id) : null;
   el.innerHTML = `
     <div class="panel">
       <div class="panel-body">
@@ -1234,7 +1341,8 @@ function renderNewOT(){
         <div class="section-title">Employee Information</div>
         <div class="form-grid">
           <div class="field full"><label>Employee *</label>
-            <select id="otEmp"><option value="">— Select Employee —</option>${activeEmployees.map(e=>`<option value="${e.id}">${esc(e.first_name)} ${esc(e.last_name)} — ${esc(e.employee_number)}</option>`).join('')}</select>
+            <select id="otEmp" ${lockEmployee?'disabled':''}><option value="">— Select Employee —</option>${activeEmployees.map(e=>`<option value="${e.id}">${esc(e.first_name)} ${esc(e.last_name)} — ${esc(e.employee_number)}</option>`).join('')}</select>
+            ${lockEmployee ? `<p style="font-size:11.5px;color:var(--slate-500);margin:6px 0 0;">Filed as ${esc(myEmployee?.first_name||'')} ${esc(myEmployee?.last_name||'')}. Contact an Administrator to change your linked employee record.</p>` : ''}
           </div>
           <div class="field"><label>Employee Number</label><input id="otEmpNo" disabled></div>
           <div class="field"><label>Company</label><input id="otCompany" disabled></div>
@@ -1276,7 +1384,7 @@ function renderNewOT(){
     </div>`;
 
   const empSel = $('#otEmp');
-  empSel.addEventListener('change', ()=>{
+  const fillEmployeeFields = ()=>{
     const emp = STATE.employees.find(e=>e.id===empSel.value);
     $('#otEmpNo').value = emp?.employee_number || '';
     $('#otCompany').value = emp?.company || '';
@@ -1284,7 +1392,12 @@ function renderNewOT(){
     $('#otWh').value = emp ? (STATE.warehouses.find(w=>w.id===emp.warehouse_id)?.name || '') : '';
     $('#otPos').value = emp?.position || '';
     $('#otMgr').value = emp?.manager_name || '';
-  });
+  };
+  empSel.addEventListener('change', fillEmployeeFields);
+  if(lockEmployee && myEmployee){
+    empSel.value = myEmployee.id;
+    fillEmployeeFields();
+  }
   const recalc = ()=>{
     const h = calcHours($('#otDate').value, $('#otStart').value, $('#otEnd').value);
     $('#otHoursPill').textContent = h.toFixed(2) + ' Hours';
@@ -1388,7 +1501,10 @@ function filteredOtList(){
     if(from && r.ot_date < from) return false;
     if(to && r.ot_date > to) return false;
     if(STATE.profile.role==='REQUESTOR' && r.created_by!==STATE.user.id) return false;
-    if(STATE.profile.role==='SUPERVISOR' && STATE.profile.warehouse_id && r.warehouse_id!==STATE.profile.warehouse_id) return false;
+    if(STATE.profile.role==='APPROVER'){
+      const myEmployeeIds = STATE.employeeApprovers.filter(ea=>ea.approver_id===STATE.user.id).map(ea=>ea.employee_id);
+      if(!myEmployeeIds.includes(r.employee_id)) return false;
+    }
     return true;
   });
 }
@@ -1501,7 +1617,14 @@ async function renderApproval(){
     <div class="panel-body table-wrap" id="apprWrap"><div class="empty-state"><span class="loader dark"></span></div></div></div>`;
   if(!requireSb()) return;
   let q = sb.from('ot_requests').select('*').eq('status','PENDING APPROVAL').order('created_at');
-  if(STATE.profile.role==='SUPERVISOR' && STATE.profile.warehouse_id) q = q.eq('warehouse_id', STATE.profile.warehouse_id);
+  if(STATE.profile.role==='APPROVER'){
+    const myEmployeeIds = STATE.employeeApprovers.filter(ea=>ea.approver_id===STATE.user.id).map(ea=>ea.employee_id);
+    if(!myEmployeeIds.length){
+      $('#apprWrap').innerHTML = emptyState('No employees assigned to you yet.', 'Ask an Administrator to assign you as an approver for specific employees in the Employees screen.');
+      return;
+    }
+    q = q.in('employee_id', myEmployeeIds);
+  }
   const { data, error } = await q;
   if(error){ $('#apprWrap').innerHTML = emptyState('Could not load pending requests.', friendlyError(error)); return; }
   const rows = data || [];
@@ -1776,6 +1899,9 @@ function renderUserFormModal(u){
         ${isNew ? `<div class="field"><label>Temporary Password *</label><input id="uPassword" type="password" placeholder="Min. 6 characters"></div>` : ''}
         <div class="field"><label>Role</label><select id="uRole">${Object.keys(ROLE_LABELS).map(r=>`<option value="${r}" ${u?.role===r?'selected':''}>${ROLE_LABELS[r]}</option>`).join('')}</select></div>
         <div class="field"><label>Warehouse</label><select id="uWh"><option value="">— None —</option>${STATE.warehouses.map(w=>`<option value="${w.id}" ${u?.warehouse_id===w.id?'selected':''}>${esc(w.name)}</option>`).join('')}</select></div>
+        <div class="field full" id="uEmpField"><label>Linked Employee Record <span style="font-weight:400;color:var(--slate-500);">(for Employee role — auto-fills their OT request form)</span></label>
+          <select id="uEmployee"><option value="">— None —</option>${STATE.employees.filter(e=>e.is_active).map(e=>`<option value="${e.id}" ${u?.employee_id===e.id?'selected':''}>${esc(e.first_name)} ${esc(e.last_name)} — ${esc(e.employee_number)}</option>`).join('')}</select>
+        </div>
         <div class="field"><label>Status</label><select id="uActive"><option value="true" ${u?.is_active!==false?'selected':''}>Active</option><option value="false" ${u?.is_active===false?'selected':''}>Inactive</option></select></div>
       </div>
       ${isNew ? `<p style="font-size:11.5px;color:var(--slate-500);margin-top:10px;">The user signs in with just the username above and this password — no email required.</p>` : ''}
@@ -1783,11 +1909,18 @@ function renderUserFormModal(u){
     footHtml: `<button class="btn btn-outline" onclick="closeModal()">Cancel</button><button class="btn btn-amber" id="uSave">${isNew?'Create User':'Save'}</button>`
   });
 
+  const syncEmpFieldVisibility = ()=>{
+    $('#uEmpField').style.display = $('#uRole').value === 'REQUESTOR' ? '' : 'none';
+  };
+  syncEmpFieldVisibility();
+  $('#uRole').addEventListener('change', syncEmpFieldVisibility);
+
   $('#uSave').onclick = async ()=>{
     const fullName = $('#uName').value.trim();
     const username = $('#uUsername').value.trim();
     const role = $('#uRole').value;
     const warehouseId = $('#uWh').value || null;
+    const employeeId = role === 'REQUESTOR' ? ($('#uEmployee').value || null) : null;
     const isActive = $('#uActive').value === 'true';
     if(!fullName || !username){ toast('Full name and username are required.', 'error'); return; }
 
@@ -1803,13 +1936,13 @@ function renderUserFormModal(u){
         const newUserId = signUpData.user?.id;
         if(!newUserId) throw new Error('Account created but no user id was returned.');
         const { error: profErr } = await sb.from('user_profiles').insert({
-          id: newUserId, username: username, full_name: fullName, role, warehouse_id: warehouseId, is_active: isActive
+          id: newUserId, username: username, full_name: fullName, role, warehouse_id: warehouseId, employee_id: employeeId, is_active: isActive
         });
         if(profErr) throw profErr;
         toast(`User "${username}" created.`, 'success');
       } else {
         const { error } = await sb.from('user_profiles').update({
-          full_name: fullName, role, warehouse_id: warehouseId, is_active: isActive, updated_at: new Date().toISOString()
+          full_name: fullName, role, warehouse_id: warehouseId, employee_id: employeeId, is_active: isActive, updated_at: new Date().toISOString()
         }).eq('id', u.id);
         if(error) throw error;
         toast('User updated.', 'success');
