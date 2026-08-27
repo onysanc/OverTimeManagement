@@ -195,10 +195,15 @@ create index if not exists idx_log_ot on ot_activity_log(ot_request_id);
 
 -- ============================================================
 -- FUNCTION: generate_ot_series
--- Generates a short unique 5-character OT series code (e.g. "A3K9F").
--- Uses uppercase letters + digits, excluding visually ambiguous characters
--- (0, O, 1, I) so it's easy to read/write on printed forms. Retries on the
--- rare chance of a collision against existing ot_requests.ot_series_no.
+-- Generates a sequential OT series code per warehouse, formatted as
+-- {WAREHOUSE_CODE}EMP{running number, zero-padded to 3 digits}
+-- e.g. BAESAEMP001, BAESAEMP002, BAESAEMP003 ...
+-- The counter never resets (it is NOT per-day) — it keeps climbing for as
+-- long as that warehouse code is used. Uses ot_series_counters with a fixed
+-- sentinel series_date so the existing (warehouse_code, series_date) table
+-- shape can be reused as a single running counter per warehouse, without an
+-- ALTER TABLE. Row-locked via the upsert so concurrent submissions never
+-- collide.
 -- ============================================================
 create or replace function generate_ot_series(p_warehouse_code text default null)
 returns text
@@ -206,21 +211,17 @@ language plpgsql
 security definer
 as $$
 declare
-  v_chars text := 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; -- no 0/O/1/I
-  v_series text;
-  v_exists boolean;
-  v_attempts integer := 0;
+  v_code text := coalesce(upper(p_warehouse_code), 'GEN');
+  v_counter_date date := date '2000-01-01'; -- sentinel: makes the counter run continuously, not per-day
+  v_num integer;
 begin
-  loop
-    v_series := '';
-    for i in 1..5 loop
-      v_series := v_series || substr(v_chars, floor(random() * length(v_chars) + 1)::int, 1);
-    end loop;
-    select exists(select 1 from ot_requests where ot_series_no = v_series) into v_exists;
-    v_attempts := v_attempts + 1;
-    exit when not v_exists or v_attempts > 20;
-  end loop;
-  return v_series;
+  insert into ot_series_counters (warehouse_code, series_date, last_number)
+  values (v_code, v_counter_date, 1)
+  on conflict (warehouse_code, series_date)
+  do update set last_number = ot_series_counters.last_number + 1
+  returning last_number into v_num;
+
+  return v_code || 'EMP' || lpad(v_num::text, 3, '0');
 end;
 $$;
 
@@ -1410,6 +1411,32 @@ function renderNewOT(){
   };
   ['otDate','otStart','otEnd'].forEach(id=> $('#'+id).addEventListener('input', recalc));
 
+  // OT Start auto-fill: OT begins 9 hours after Actual Time In (8 working
+  // hours + 1 hour break). Falls back to the Regular Schedule "From" time if
+  // Actual Time In hasn't been entered yet. Only overwrites OT Start while it
+  // is still holding a value this auto-fill produced — a manual edit by the
+  // user is never clobbered by a later change to Actual Time In / schedule.
+  let otStartAutoValue = null;
+  const computeAutoOtStart = ()=>{
+    const base = $('#otActualIn').value || $('#otRegFrom').value;
+    if(!base) return '';
+    const [h, m] = base.split(':').map(Number);
+    const total = (h * 60 + m + 9 * 60) % (24 * 60);
+    const hh = String(Math.floor(total / 60)).padStart(2, '0');
+    const mm = String(total % 60).padStart(2, '0');
+    return `${hh}:${mm}`;
+  };
+  const autoFillOtStart = ()=>{
+    const startEl = $('#otStart');
+    if(!startEl.value || startEl.value === otStartAutoValue){
+      const computed = computeAutoOtStart();
+      startEl.value = computed;
+      otStartAutoValue = computed;
+      recalc();
+    }
+  };
+  ['otActualIn','otRegFrom'].forEach(id=> $('#'+id).addEventListener('input', autoFillOtStart));
+
   $('#submitOtBtn').addEventListener('click', submitOtRequest);
 }
 
@@ -1429,9 +1456,10 @@ async function submitOtRequest(){
     let series;
     const rpc = await sb.rpc('generate_ot_series', { p_warehouse_code: wh.code });
     if(rpc.error){
-      // Fallback client-side series (not collision-proof — apply the SQL function for production use)
-      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O/1/I
-      series = Array.from({length:5}, ()=> chars[Math.floor(Math.random()*chars.length)]).join('');
+      // Fallback client-side series (NOT a real sequential number — the SQL
+      // function is the source of truth for the running count; this only
+      // keeps the format consistent, e.g. BAESAEMP482, if the RPC call fails)
+      series = `${(wh.code||'GEN').toUpperCase()}EMP${String(Math.floor(Math.random()*900+100))}`;
     } else {
       series = rpc.data;
     }
