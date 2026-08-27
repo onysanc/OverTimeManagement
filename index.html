@@ -1,0 +1,1715 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SYSU OT Management System</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+
+<!--
+================================================================================
+ SUPABASE SQL SETUP
+ Copy everything in this comment block into the Supabase SQL Editor and run it
+ BEFORE using this app. Run once, top to bottom, on a fresh project.
+================================================================================
+
+-- ============================================================
+-- EXTENSIONS
+-- ============================================================
+create extension if not exists "uuid-ossp";
+
+-- ============================================================
+-- TABLE: warehouses
+-- ============================================================
+create table if not exists warehouses (
+  id uuid primary key default uuid_generate_v4(),
+  name text not null,
+  code text not null unique,
+  is_active boolean not null default true,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+-- ============================================================
+-- TABLE: user_profiles
+-- One row per authenticated user (id = auth.users.id).
+-- role: ADMIN | REQUESTOR | SUPERVISOR | HR | PAYROLL
+-- ============================================================
+create table if not exists user_profiles (
+  id uuid primary key references auth.users(id) on delete cascade,
+  username text not null unique,
+  full_name text not null,
+  role text not null default 'REQUESTOR'
+       check (role in ('ADMIN','REQUESTOR','SUPERVISOR','HR','PAYROLL')),
+  warehouse_id uuid references warehouses(id),
+  employee_id uuid,
+  is_active boolean not null default true,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+-- ============================================================
+-- TABLE: employees
+-- ============================================================
+create table if not exists employees (
+  id uuid primary key default uuid_generate_v4(),
+  employee_number text not null unique,
+  first_name text not null,
+  last_name text not null,
+  company text,
+  department text,
+  position text,
+  warehouse_id uuid references warehouses(id),
+  manager_name text,
+  employment_status text default 'REGULAR',
+  is_active boolean not null default true,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index if not exists idx_employees_warehouse on employees(warehouse_id);
+
+-- ============================================================
+-- TABLE: ot_series_counters (per warehouse per day sequence)
+-- ============================================================
+create table if not exists ot_series_counters (
+  warehouse_code text not null,
+  series_date date not null,
+  last_number integer not null default 0,
+  primary key (warehouse_code, series_date)
+);
+
+-- ============================================================
+-- TABLE: ot_requests
+-- ============================================================
+create table if not exists ot_requests (
+  id uuid primary key default uuid_generate_v4(),
+  ot_series_no text not null unique,
+  employee_id uuid references employees(id),
+  employee_number text,
+  employee_name text,
+  company text,
+  department text,
+  position text,
+  warehouse_id uuid references warehouses(id),
+  manager_name text,
+  reg_sched_from text,
+  reg_sched_to text,
+  actual_time_in text,
+  ot_date date not null,
+  ot_start time not null,
+  ot_end time not null,
+  requested_hours numeric(6,2) not null default 0,
+  nature_of_work text not null,
+  actual_start time,
+  actual_end time,
+  actual_hours numeric(6,2),
+  security_guard_name text,
+  security_verification_time text,
+  security_remarks text,
+  status text not null default 'PENDING APPROVAL'
+    check (status in ('DRAFT','SUBMITTED','PENDING APPROVAL','APPROVED','DISAPPROVED','HR ENDORSED','PAYROLL PROCESSED','CANCELLED')),
+  approver_name text,
+  approval_datetime timestamptz,
+  approval_remarks text,
+  disapprover_name text,
+  disapproval_datetime timestamptz,
+  disapproval_reason text,
+  hr_personnel text,
+  hr_datetime timestamptz,
+  hr_remarks text,
+  payroll_personnel text,
+  payroll_datetime timestamptz,
+  payroll_remarks text,
+  created_by uuid references auth.users(id),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index if not exists idx_ot_employee on ot_requests(employee_id);
+create index if not exists idx_ot_warehouse on ot_requests(warehouse_id);
+create index if not exists idx_ot_date on ot_requests(ot_date);
+create index if not exists idx_ot_status on ot_requests(status);
+create index if not exists idx_ot_series on ot_requests(ot_series_no);
+
+-- ============================================================
+-- TABLE: ot_activity_log
+-- ============================================================
+create table if not exists ot_activity_log (
+  id uuid primary key default uuid_generate_v4(),
+  ot_request_id uuid references ot_requests(id) on delete cascade,
+  action text not null,
+  actor_name text,
+  actor_role text,
+  notes text,
+  created_at timestamptz not null default now()
+);
+create index if not exists idx_log_ot on ot_activity_log(ot_request_id);
+
+-- ============================================================
+-- FUNCTION: generate_ot_series
+-- Transaction-safe unique series generator: OT-YYYYMMDD-CODE-00001
+-- ============================================================
+create or replace function generate_ot_series(p_warehouse_code text)
+returns text
+language plpgsql
+security definer
+as $$
+declare
+  v_date date := current_date;
+  v_next integer;
+  v_series text;
+begin
+  insert into ot_series_counters(warehouse_code, series_date, last_number)
+  values (p_warehouse_code, v_date, 1)
+  on conflict (warehouse_code, series_date)
+  do update set last_number = ot_series_counters.last_number + 1
+  returning last_number into v_next;
+
+  v_series := 'OT-' || to_char(v_date,'YYYYMMDD') || '-' || p_warehouse_code || '-' || lpad(v_next::text, 5, '0');
+  return v_series;
+end;
+$$;
+
+-- ============================================================
+-- ROW LEVEL SECURITY
+-- ============================================================
+alter table warehouses enable row level security;
+alter table employees enable row level security;
+alter table user_profiles enable row level security;
+alter table ot_requests enable row level security;
+alter table ot_activity_log enable row level security;
+
+-- Helper: read own profile
+create policy "profile self read" on user_profiles for select
+  using (id = auth.uid());
+create policy "profile admin all" on user_profiles for all
+  using (exists (select 1 from user_profiles p where p.id = auth.uid() and p.role = 'ADMIN'));
+
+-- Warehouses / Employees: any authenticated user can read; only ADMIN writes
+create policy "warehouses read" on warehouses for select using (auth.role() = 'authenticated');
+create policy "warehouses admin write" on warehouses for insert with check
+  (exists (select 1 from user_profiles p where p.id = auth.uid() and p.role = 'ADMIN'));
+create policy "warehouses admin update" on warehouses for update using
+  (exists (select 1 from user_profiles p where p.id = auth.uid() and p.role = 'ADMIN'));
+
+create policy "employees read" on employees for select using (auth.role() = 'authenticated');
+create policy "employees admin write" on employees for insert with check
+  (exists (select 1 from user_profiles p where p.id = auth.uid() and p.role = 'ADMIN'));
+create policy "employees admin update" on employees for update using
+  (exists (select 1 from user_profiles p where p.id = auth.uid() and p.role = 'ADMIN'));
+
+-- OT requests: requestors see their own; supervisors see their warehouse;
+-- HR/Payroll/Admin see all approved-stage-appropriate records.
+create policy "ot select own" on ot_requests for select using (
+  created_by = auth.uid()
+  or exists (select 1 from user_profiles p where p.id = auth.uid() and p.role in ('ADMIN','HR','PAYROLL'))
+  or exists (select 1 from user_profiles p where p.id = auth.uid() and p.role = 'SUPERVISOR' and p.warehouse_id = ot_requests.warehouse_id)
+);
+create policy "ot insert own" on ot_requests for insert with check (created_by = auth.uid());
+create policy "ot update permitted" on ot_requests for update using (
+  created_by = auth.uid()
+  or exists (select 1 from user_profiles p where p.id = auth.uid() and p.role in ('ADMIN','HR','PAYROLL','SUPERVISOR'))
+);
+
+create policy "log select" on ot_activity_log for select using (auth.role() = 'authenticated');
+create policy "log insert" on ot_activity_log for insert with check (auth.role() = 'authenticated');
+
+-- ============================================================
+-- SAMPLE DATA  (remove before going live)
+-- ============================================================
+insert into warehouses (name, code) values
+ ('BAESA','BAE'), ('BULACAN','BUL'), ('CARMONA','CAR'), ('VILLASIS','VIL'),
+ ('CEBU','CEB'), ('ILOILO','ILO'), ('DAVAO','DAV'), ('CDO','CDO')
+on conflict (code) do nothing;
+
+insert into employees (employee_number, first_name, last_name, company, department, position, warehouse_id, manager_name)
+select '2026-0001','Juan','Dela Cruz','SYSU Group','Warehouse Ops','Picker', w.id, 'Maria Santos'
+from warehouses w where w.code='BAE'
+on conflict (employee_number) do nothing;
+
+insert into employees (employee_number, first_name, last_name, company, department, position, warehouse_id, manager_name)
+select '2026-0002','Ana','Reyes','SYSU Group','Inventory','Checker', w.id, 'Maria Santos'
+from warehouses w where w.code='BAE'
+on conflict (employee_number) do nothing;
+-- END SAMPLE DATA (remove before going live)
+
+================================================================================
+ END SUPABASE SQL SETUP
+================================================================================
+-->
+
+<style>
+:root{
+  --navy-950:#0b1220;
+  --navy-900:#0f1b30;
+  --navy-800:#152640;
+  --navy-700:#1c3355;
+  --slate-50:#f6f8fb;
+  --slate-100:#eef1f6;
+  --slate-200:#e2e7ef;
+  --slate-300:#c9d2e0;
+  --slate-500:#6b7a95;
+  --slate-600:#4d5c78;
+  --slate-800:#26314a;
+  --amber-500:#f59e0b;
+  --amber-600:#d97e06;
+  --amber-50:#fff7e8;
+  --green-600:#1a9c5c;
+  --green-50:#e8f8f0;
+  --red-600:#d94a3f;
+  --red-50:#fdecea;
+  --blue-600:#2563a8;
+  --blue-50:#eaf2fb;
+  --purple-600:#7c4fd1;
+  --purple-50:#f2ecfb;
+  --teal-600:#0e8f8a;
+  --teal-50:#e6f6f5;
+  --font-display:'Inter',sans-serif;
+  --font-mono:'JetBrains Mono',monospace;
+  --radius:10px;
+  --shadow:0 1px 2px rgba(15,27,48,.06), 0 4px 14px rgba(15,27,48,.06);
+}
+*{box-sizing:border-box;}
+html,body{margin:0;padding:0;}
+body{
+  font-family:var(--font-display);
+  background:var(--slate-50);
+  color:var(--navy-900);
+  -webkit-font-smoothing:antialiased;
+}
+button{font-family:inherit;cursor:pointer;}
+input,select,textarea{font-family:inherit;}
+a{color:inherit;}
+::-webkit-scrollbar{width:10px;height:10px;}
+::-webkit-scrollbar-thumb{background:var(--slate-300);border-radius:8px;}
+
+/* ---------- Login ---------- */
+#loginScreen{
+  min-height:100vh;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  background:
+    radial-gradient(circle at 15% 20%, rgba(245,158,11,.12), transparent 40%),
+    linear-gradient(160deg, var(--navy-950), var(--navy-800));
+  padding:20px;
+}
+.login-card{
+  width:100%;
+  max-width:400px;
+  background:#fff;
+  border-radius:16px;
+  padding:36px 32px 28px;
+  box-shadow:0 30px 60px rgba(0,0,0,.35);
+}
+.login-brand{display:flex;align-items:center;gap:12px;margin-bottom:6px;}
+.login-brand .mark{
+  width:42px;height:42px;border-radius:10px;
+  background:linear-gradient(135deg,var(--amber-500),var(--amber-600));
+  display:flex;align-items:center;justify-content:center;color:#fff;font-weight:800;font-size:18px;
+}
+.login-brand h1{font-size:18px;margin:0;font-weight:800;letter-spacing:.2px;}
+.login-brand p{margin:0;font-size:12px;color:var(--slate-500);}
+.login-card form{margin-top:22px;display:flex;flex-direction:column;gap:14px;}
+.field label{display:block;font-size:12.5px;font-weight:600;color:var(--slate-600);margin-bottom:6px;}
+.field input, .field select, .field textarea{
+  width:100%;padding:10px 12px;border:1.5px solid var(--slate-200);border-radius:8px;font-size:14px;
+  background:var(--slate-50);transition:border-color .15s;
+}
+.field input:focus, .field select:focus, .field textarea:focus{outline:none;border-color:var(--amber-500);background:#fff;}
+.btn{
+  border:none;border-radius:8px;padding:10px 16px;font-size:14px;font-weight:600;
+  display:inline-flex;align-items:center;gap:8px;justify-content:center;transition:transform .1s, box-shadow .15s;
+}
+.btn:active{transform:translateY(1px);}
+.btn-primary{background:var(--navy-900);color:#fff;}
+.btn-primary:hover{background:var(--navy-800);}
+.btn-amber{background:var(--amber-500);color:#221302;}
+.btn-amber:hover{background:var(--amber-600);}
+.btn-outline{background:#fff;color:var(--navy-900);border:1.5px solid var(--slate-200);}
+.btn-outline:hover{border-color:var(--slate-500);}
+.btn-green{background:var(--green-600);color:#fff;}
+.btn-red{background:var(--red-600);color:#fff;}
+.btn-ghost{background:transparent;color:var(--slate-600);}
+.btn-ghost:hover{background:var(--slate-100);}
+.btn-sm{padding:6px 10px;font-size:12.5px;border-radius:7px;}
+.btn-block{width:100%;}
+.login-error{background:var(--red-50);color:var(--red-600);font-size:12.5px;padding:8px 10px;border-radius:7px;display:none;}
+.login-hint{margin-top:16px;font-size:11.5px;color:var(--slate-500);line-height:1.5;text-align:center;}
+
+/* ---------- App shell ---------- */
+#app{display:none;min-height:100vh;}
+.shell{display:flex;min-height:100vh;}
+.sidebar{
+  width:250px;flex-shrink:0;background:var(--navy-950);color:#cdd6e6;
+  display:flex;flex-direction:column;position:sticky;top:0;height:100vh;overflow-y:auto;
+  transition:transform .2s ease;
+}
+.sidebar .brand{padding:20px 18px 14px;display:flex;align-items:center;gap:10px;border-bottom:1px solid rgba(255,255,255,.08);}
+.sidebar .brand .mark{width:34px;height:34px;border-radius:8px;background:linear-gradient(135deg,var(--amber-500),var(--amber-600));display:flex;align-items:center;justify-content:center;color:#221302;font-weight:800;}
+.sidebar .brand div h1{font-size:14px;margin:0;color:#fff;font-weight:800;}
+.sidebar .brand div p{font-size:10.5px;margin:0;color:#93a1bd;}
+.nav-group{padding:14px 10px 4px;}
+.nav-group-label{font-size:10.5px;letter-spacing:.08em;color:#63719a;font-weight:700;padding:6px 10px;text-transform:uppercase;}
+.nav-item{
+  display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:8px;font-size:13.5px;
+  color:#c3cde0;cursor:pointer;margin-bottom:2px;font-weight:500;
+}
+.nav-item i{width:16px;text-align:center;color:#7c8bab;font-size:13px;}
+.nav-item:hover{background:rgba(255,255,255,.06);color:#fff;}
+.nav-item.active{background:var(--amber-500);color:#221302;}
+.nav-item.active i{color:#221302;}
+.sidebar-footer{margin-top:auto;padding:14px;border-top:1px solid rgba(255,255,255,.08);}
+.user-chip{display:flex;align-items:center;gap:9px;padding:8px;border-radius:8px;}
+.user-chip .avatar{width:32px;height:32px;border-radius:50%;background:var(--navy-700);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:12.5px;color:#fff;}
+.user-chip .who{flex:1;min-width:0;}
+.user-chip .who .name{font-size:12.5px;font-weight:600;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.user-chip .who .role{font-size:10.5px;color:#8a97b5;}
+.logout-btn{width:100%;margin-top:8px;background:rgba(255,255,255,.06);color:#e5eaf3;border:none;padding:8px;border-radius:7px;font-size:12.5px;font-weight:600;}
+.logout-btn:hover{background:rgba(255,255,255,.12);}
+
+.main{flex:1;min-width:0;display:flex;flex-direction:column;}
+.topbar{
+  height:60px;flex-shrink:0;background:#fff;border-bottom:1px solid var(--slate-200);
+  display:flex;align-items:center;padding:0 22px;gap:14px;position:sticky;top:0;z-index:20;
+}
+.topbar .menu-toggle{display:none;background:none;border:none;font-size:18px;color:var(--navy-900);}
+.topbar h2{font-size:16px;margin:0;font-weight:700;}
+.topbar .spacer{flex:1;}
+.wh-badge{font-size:11.5px;background:var(--slate-100);padding:5px 10px;border-radius:20px;font-weight:600;color:var(--slate-600);}
+.content{padding:22px;flex:1;}
+
+.cards-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px;margin-bottom:20px;}
+.stat-card{background:#fff;border-radius:12px;padding:16px 16px;box-shadow:var(--shadow);border:1px solid var(--slate-200);}
+.stat-card .label{font-size:11px;font-weight:700;letter-spacing:.04em;color:var(--slate-500);text-transform:uppercase;}
+.stat-card .value{font-size:26px;font-weight:800;margin-top:6px;font-family:var(--font-mono);}
+.stat-card .icon{float:right;width:34px;height:34px;border-radius:8px;display:flex;align-items:center;justify-content:center;font-size:14px;}
+
+.charts-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:20px;}
+.chart-card{background:#fff;border-radius:12px;padding:18px;box-shadow:var(--shadow);border:1px solid var(--slate-200);}
+.chart-card h3{margin:0 0 12px;font-size:13.5px;font-weight:700;color:var(--navy-800);}
+.chart-card .chart-wrap{position:relative;height:230px;}
+
+.panel{background:#fff;border-radius:12px;box-shadow:var(--shadow);border:1px solid var(--slate-200);}
+.panel-head{padding:16px 18px;border-bottom:1px solid var(--slate-200);display:flex;align-items:center;gap:10px;flex-wrap:wrap;}
+.panel-head h3{margin:0;font-size:14.5px;font-weight:700;flex:1;}
+.panel-body{padding:16px 18px;}
+
+.toolbar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px;}
+.toolbar input, .toolbar select{padding:8px 10px;border:1.5px solid var(--slate-200);border-radius:8px;font-size:13px;background:var(--slate-50);}
+.toolbar .search-box{position:relative;}
+.toolbar .search-box i{position:absolute;left:10px;top:50%;transform:translateY(-50%);color:var(--slate-500);font-size:12px;}
+.toolbar .search-box input{padding-left:28px;min-width:200px;}
+
+table{width:100%;border-collapse:collapse;font-size:13px;}
+thead th{
+  text-align:left;font-size:10.5px;text-transform:uppercase;letter-spacing:.05em;color:var(--slate-500);
+  border-bottom:1.5px solid var(--slate-200);padding:9px 10px;white-space:nowrap;font-weight:700;
+}
+tbody td{padding:10px 10px;border-bottom:1px solid var(--slate-100);vertical-align:middle;}
+tbody tr:hover{background:var(--slate-50);}
+.table-wrap{overflow-x:auto;}
+.mono{font-family:var(--font-mono);}
+.empty-state{padding:50px 20px;text-align:center;color:var(--slate-500);}
+.empty-state i{font-size:30px;color:var(--slate-300);margin-bottom:10px;display:block;}
+
+.badge{display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:700;padding:4px 9px;border-radius:20px;white-space:nowrap;}
+.badge-pending{background:var(--blue-50);color:var(--blue-600);}
+.badge-approved{background:var(--green-50);color:var(--green-600);}
+.badge-disapproved{background:var(--red-50);color:var(--red-600);}
+.badge-hr{background:var(--purple-50);color:var(--purple-600);}
+.badge-payroll{background:var(--teal-50);color:var(--teal-600);}
+.badge-draft, .badge-cancelled{background:var(--slate-100);color:var(--slate-600);}
+.badge-submitted{background:var(--amber-50);color:var(--amber-600);}
+
+.pagination{display:flex;align-items:center;gap:6px;justify-content:flex-end;margin-top:12px;font-size:12.5px;color:var(--slate-600);}
+.pagination button{border:1px solid var(--slate-200);background:#fff;border-radius:6px;width:28px;height:28px;}
+.pagination button:disabled{opacity:.4;cursor:default;}
+
+/* ---------- Forms ---------- */
+.form-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:14px;}
+.form-grid .full{grid-column:1/-1;}
+.section-title{font-size:12.5px;font-weight:800;text-transform:uppercase;letter-spacing:.05em;color:var(--amber-600);margin:22px 0 10px;padding-top:14px;border-top:1px dashed var(--slate-200);}
+.section-title:first-child{margin-top:0;padding-top:0;border-top:none;}
+.hours-pill{display:inline-block;background:var(--amber-50);color:var(--amber-600);font-family:var(--font-mono);font-weight:700;padding:6px 12px;border-radius:8px;font-size:14px;}
+
+/* ---------- Modal ---------- */
+.modal-backdrop{
+  position:fixed;inset:0;background:rgba(11,18,32,.55);display:none;align-items:center;justify-content:center;
+  z-index:100;padding:20px;
+}
+.modal-backdrop.open{display:flex;}
+.modal{background:#fff;border-radius:14px;max-width:640px;width:100%;max-height:90vh;display:flex;flex-direction:column;box-shadow:0 30px 70px rgba(0,0,0,.4);}
+.modal.modal-lg{max-width:900px;}
+.modal-head{padding:16px 20px;border-bottom:1px solid var(--slate-200);display:flex;align-items:center;gap:10px;}
+.modal-head h3{margin:0;font-size:15px;font-weight:700;flex:1;}
+.modal-head button{background:none;border:none;font-size:18px;color:var(--slate-500);}
+.modal-body{padding:20px;overflow-y:auto;}
+.modal-foot{padding:14px 20px;border-top:1px solid var(--slate-200);display:flex;justify-content:flex-end;gap:10px;}
+
+/* ---------- Toast ---------- */
+#toastHost{position:fixed;bottom:22px;right:22px;z-index:200;display:flex;flex-direction:column;gap:10px;}
+.toast{
+  background:var(--navy-900);color:#fff;padding:12px 16px;border-radius:9px;font-size:13px;font-weight:500;
+  box-shadow:0 12px 26px rgba(0,0,0,.25);display:flex;align-items:center;gap:10px;min-width:240px;
+  animation:slideIn .2s ease;
+}
+.toast.success{background:var(--green-600);}
+.toast.error{background:var(--red-600);}
+@keyframes slideIn{from{transform:translateX(30px);opacity:0;}to{transform:translateX(0);opacity:1;}}
+
+.audit-item{display:flex;gap:12px;padding:10px 0;border-bottom:1px dashed var(--slate-200);}
+.audit-item:last-child{border-bottom:none;}
+.audit-dot{width:9px;height:9px;border-radius:50%;background:var(--amber-500);margin-top:5px;flex-shrink:0;}
+.audit-item .t{font-size:13px;font-weight:600;}
+.audit-item .d{font-size:11.5px;color:var(--slate-500);}
+
+.loader{display:inline-block;width:16px;height:16px;border:2.5px solid rgba(255,255,255,.4);border-top-color:#fff;border-radius:50%;animation:spin .7s linear infinite;}
+.loader.dark{border-color:var(--slate-200);border-top-color:var(--navy-900);}
+@keyframes spin{to{transform:rotate(360deg);}}
+#pageLoader{position:fixed;inset:0;background:rgba(246,248,251,.7);display:none;align-items:center;justify-content:center;z-index:300;}
+#pageLoader.show{display:flex;}
+
+/* ---------- Print ---------- */
+#printArea{display:none;}
+@media print{
+  body *{visibility:hidden;}
+  #printArea, #printArea *{visibility:visible;}
+  #printArea{display:block;position:absolute;top:0;left:0;width:100%;padding:14mm;}
+  .no-print{display:none !important;}
+}
+.print-form{font-family:var(--font-display);color:#111;}
+.print-form .pf-head{text-align:center;border-bottom:2px solid #111;padding-bottom:10px;margin-bottom:14px;}
+.print-form .pf-head .formno{font-size:10px;letter-spacing:.05em;}
+.print-form .pf-head h2{margin:4px 0 0;font-size:16px;}
+.print-form .pf-head h3{margin:2px 0 0;font-size:13px;font-weight:600;}
+.print-form .pf-series{text-align:right;font-family:var(--font-mono);font-weight:700;font-size:12px;margin-bottom:10px;}
+.print-form table.pf-table{width:100%;border-collapse:collapse;font-size:12px;margin-bottom:10px;}
+.print-form table.pf-table td{border:1px solid #999;padding:6px 8px;}
+.print-form .pf-label{font-weight:700;font-size:10px;text-transform:uppercase;color:#555;}
+.print-form .pf-sig{margin-top:26px;display:flex;justify-content:space-between;font-size:12px;}
+.print-form .pf-sig div{width:45%;text-align:center;border-top:1px solid #333;padding-top:4px;}
+
+@media (max-width:980px){
+  .charts-grid{grid-template-columns:1fr;}
+  .form-grid{grid-template-columns:1fr;}
+}
+@media (max-width:820px){
+  .sidebar{position:fixed;left:0;top:0;z-index:60;transform:translateX(-100%);}
+  .sidebar.open{transform:translateX(0);}
+  .topbar .menu-toggle{display:block;}
+  .table-wrap table{min-width:760px;}
+}
+</style>
+</head>
+<body>
+
+<!-- ===================== LOGIN SCREEN ===================== -->
+<div id="loginScreen">
+  <div class="login-card">
+    <div class="login-brand">
+      <div class="mark">S</div>
+      <div>
+        <h1>SYSU OT Management</h1>
+        <p>Digital Request for OT Work</p>
+      </div>
+    </div>
+    <form id="loginForm">
+      <div class="login-error" id="loginError"></div>
+      <div class="field">
+        <label>Username</label>
+        <input type="text" id="loginUsername" required placeholder="AnthonySanchez" autocomplete="username">
+      </div>
+      <div class="field">
+        <label>Password</label>
+        <input type="password" id="loginPassword" required placeholder="••••••••">
+      </div>
+      <button type="submit" class="btn btn-amber btn-block" id="loginBtn">
+        <span>Sign In</span>
+      </button>
+    </form>
+    <p class="login-hint">Sign in with the username an Administrator gave you (no email needed). Replace <code>SUPABASE_URL</code> and <code>SUPABASE_ANON_KEY</code> at the top of the script, and run the SQL setup block (see file comments) in your Supabase project before signing in.</p>
+  </div>
+</div>
+
+<!-- ===================== APP SHELL ===================== -->
+<div id="app">
+  <div class="shell">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="mark">S</div>
+        <div>
+          <h1>SYSU OT</h1>
+          <p>Management System</p>
+        </div>
+      </div>
+      <nav id="navMenu" style="flex:1;padding-bottom:10px;"></nav>
+      <div class="sidebar-footer">
+        <div class="user-chip">
+          <div class="avatar" id="avatarInitials">--</div>
+          <div class="who">
+            <div class="name" id="sidebarName">—</div>
+            <div class="role" id="sidebarRole">—</div>
+          </div>
+        </div>
+        <button class="logout-btn" id="logoutBtn"><i class="fa-solid fa-right-from-bracket"></i> Log Out</button>
+      </div>
+    </aside>
+
+    <div class="main">
+      <div class="topbar">
+        <button class="menu-toggle" id="menuToggle"><i class="fa-solid fa-bars"></i></button>
+        <h2 id="pageTitle">Dashboard</h2>
+        <div class="spacer"></div>
+        <span class="wh-badge" id="whBadge"><i class="fa-solid fa-warehouse"></i> All Warehouses</span>
+      </div>
+      <div class="content" id="pageContent"></div>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== GENERIC MODAL ===================== -->
+<div class="modal-backdrop" id="modalBackdrop">
+  <div class="modal" id="modalBox">
+    <div class="modal-head">
+      <h3 id="modalTitle">Title</h3>
+      <button class="no-print" onclick="closeModal()"><i class="fa-solid fa-xmark"></i></button>
+    </div>
+    <div class="modal-body" id="modalBody"></div>
+    <div class="modal-foot" id="modalFoot"></div>
+  </div>
+</div>
+
+<div id="toastHost"></div>
+<div id="pageLoader"><div class="loader dark" style="width:30px;height:30px;"></div></div>
+
+<!-- ===================== PRINT AREA ===================== -->
+<div id="printArea"></div>
+
+<script>
+/* ============================================================
+   CONFIGURATION
+   Replace SUPABASE_URL and SUPABASE_ANON_KEY with the credentials
+   from your Supabase project (Project Settings > API).
+   Do NOT put a service-role key here.
+============================================================ */
+const SUPABASE_URL = "https://djjfagrwxfdtmezclenn.supabase.co/";
+const SUPABASE_ANON_KEY = "sb_publishable_JyhLgL5WgMKw1vbTn1iWOQ__trGuH-G";
+
+/* Supabase Auth requires an email under the hood. Users sign in with a plain
+   username (e.g. "AnthonySanchez") and the app maps it to a hidden internal
+   address of the form  <username>@USERNAME_DOMAIN  — no real email needed. */
+const USERNAME_DOMAIN = "sysu.local";
+function usernameToEmail(u){ return u.trim().toLowerCase().replace(/\s+/g,'') + "@" + USERNAME_DOMAIN; }
+
+const sb = (SUPABASE_URL.startsWith("http"))
+  ? supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY)
+  : null;
+
+/* ============================================================
+   GLOBAL STATE
+============================================================ */
+const STATE = {
+  user: null,          // auth user
+  profile: null,       // user_profiles row
+  warehouses: [],
+  employees: [],
+  page: 'dashboard',
+  charts: {},
+};
+
+const ROLE_LABELS = {ADMIN:'Administrator', REQUESTOR:'Requestor', SUPERVISOR:'Supervisor', HR:'HR', PAYROLL:'Payroll'};
+
+const STATUS_BADGE = {
+  'DRAFT':'badge-draft','SUBMITTED':'badge-submitted','PENDING APPROVAL':'badge-pending',
+  'APPROVED':'badge-approved','DISAPPROVED':'badge-disapproved','HR ENDORSED':'badge-hr',
+  'PAYROLL PROCESSED':'badge-payroll','CANCELLED':'badge-cancelled'
+};
+
+/* ============================================================
+   UTILITIES
+============================================================ */
+function $(sel, root=document){ return root.querySelector(sel); }
+function $all(sel, root=document){ return Array.from(root.querySelectorAll(sel)); }
+function esc(s){ if(s===null||s===undefined) return ''; return String(s).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function fmtDate(d){ if(!d) return '—'; const dt = new Date(d); if(isNaN(dt)) return d; return dt.toLocaleDateString('en-PH',{year:'numeric',month:'short',day:'2-digit'}); }
+function fmtDateTime(d){ if(!d) return '—'; const dt = new Date(d); if(isNaN(dt)) return d; return dt.toLocaleString('en-PH',{year:'numeric',month:'short',day:'2-digit',hour:'2-digit',minute:'2-digit'}); }
+function toast(msg, type='info'){
+  const host = $('#toastHost');
+  const el = document.createElement('div');
+  el.className = 'toast ' + (type==='success'?'success':type==='error'?'error':'');
+  el.innerHTML = `<i class="fa-solid ${type==='success'?'fa-circle-check':type==='error'?'fa-circle-exclamation':'fa-circle-info'}"></i><span>${esc(msg)}</span>`;
+  host.appendChild(el);
+  setTimeout(()=>{ el.style.opacity='0'; el.style.transition='opacity .3s'; setTimeout(()=>el.remove(),300); }, 3600);
+}
+function showLoader(v){ $('#pageLoader').classList.toggle('show', v); }
+function initials(name){ if(!name) return '--'; return name.split(' ').filter(Boolean).slice(0,2).map(w=>w[0].toUpperCase()).join(''); }
+
+function calcHours(dateStr, startStr, endStr){
+  if(!dateStr || !startStr || !endStr) return 0;
+  const start = new Date(`${dateStr}T${startStr}:00`);
+  let end = new Date(`${dateStr}T${endStr}:00`);
+  if(end <= start) end = new Date(end.getTime() + 24*60*60*1000); // overnight
+  const hrs = (end - start) / (1000*60*60);
+  return Math.round(hrs*100)/100;
+}
+
+function friendlyError(err){
+  console.error(err);
+  const msg = (err && err.message) ? err.message : String(err);
+  if(/duplicate key/i.test(msg)) return 'That record already exists (duplicate value).';
+  if(/JWT|not authenticated|401/i.test(msg)) return 'Your session has expired. Please log in again.';
+  if(/permission denied|RLS/i.test(msg)) return 'You are not authorized to perform this action.';
+  if(/Failed to fetch|NetworkError/i.test(msg)) return 'Could not reach the database. Check your connection or Supabase configuration.';
+  return 'Something went wrong. Please try again.';
+}
+
+function requireSb(){
+  if(!sb){ toast('Supabase is not configured yet. Set SUPABASE_URL / SUPABASE_ANON_KEY at the top of the script.', 'error'); return false; }
+  return true;
+}
+
+/* ============================================================
+   MODAL HELPERS
+============================================================ */
+function openModal({title, bodyHtml, footHtml, large=false}){
+  $('#modalTitle').textContent = title;
+  $('#modalBody').innerHTML = bodyHtml;
+  $('#modalFoot').innerHTML = footHtml || '';
+  $('#modalBox').classList.toggle('modal-lg', large);
+  $('#modalBackdrop').classList.add('open');
+}
+function closeModal(){ $('#modalBackdrop').classList.remove('open'); }
+$('#modalBackdrop').addEventListener('click', e=>{ if(e.target.id==='modalBackdrop') closeModal(); });
+
+function confirmModal(title, message, onConfirm, confirmLabel='Confirm', danger=false){
+  openModal({
+    title,
+    bodyHtml: `<p style="font-size:14px;color:var(--slate-600);line-height:1.6;">${message}</p>`,
+    footHtml: `<button class="btn btn-outline" onclick="closeModal()">Cancel</button>
+               <button class="btn ${danger?'btn-red':'btn-green'}" id="confirmBtn">${confirmLabel}</button>`
+  });
+  $('#confirmBtn').onclick = async ()=>{
+    $('#confirmBtn').innerHTML = '<span class="loader"></span>';
+    try{ await onConfirm(); closeModal(); } catch(e){ toast(friendlyError(e),'error'); $('#confirmBtn').textContent = confirmLabel; }
+  };
+}
+
+/* ============================================================
+   AUTH
+============================================================ */
+$('#loginForm').addEventListener('submit', async (e)=>{
+  e.preventDefault();
+  if(!requireSb()) return;
+  const username = $('#loginUsername').value.trim();
+  const email = usernameToEmail(username);
+  const password = $('#loginPassword').value;
+  const errBox = $('#loginError'); errBox.style.display='none';
+  $('#loginBtn').innerHTML = '<span class="loader"></span>';
+  try{
+    const { data, error } = await sb.auth.signInWithPassword({ email, password });
+    if(error) throw error;
+    await afterLogin(data.user);
+  }catch(err){
+    errBox.textContent = /Invalid login/i.test(err.message) ? 'Invalid username or password.' : friendlyError(err);
+    errBox.style.display='block';
+  }finally{
+    $('#loginBtn').innerHTML = '<span>Sign In</span>';
+  }
+});
+
+async function afterLogin(user){
+  STATE.user = user;
+  const { data: profile, error } = await sb.from('user_profiles').select('*').eq('id', user.id).single();
+  if(error || !profile){
+    toast('No user profile found for this account. Ask an Administrator to create one in user_profiles.', 'error');
+    await sb.auth.signOut();
+    return;
+  }
+  if(!profile.is_active){ toast('Your account has been deactivated.', 'error'); await sb.auth.signOut(); return; }
+  STATE.profile = profile;
+  $('#loginScreen').style.display='none';
+  $('#app').style.display='block';
+  $('#sidebarName').textContent = profile.full_name;
+  $('#sidebarRole').textContent = ROLE_LABELS[profile.role] || profile.role;
+  $('#avatarInitials').textContent = initials(profile.full_name);
+  await loadMasterData();
+  buildNav();
+  navigate('dashboard');
+}
+
+$('#logoutBtn').addEventListener('click', async ()=>{
+  if(sb) await sb.auth.signOut();
+  location.reload();
+});
+
+async function loadMasterData(){
+  if(!sb) return;
+  const [{data:wh}, {data:emp}] = await Promise.all([
+    sb.from('warehouses').select('*').order('name'),
+    sb.from('employees').select('*').order('last_name')
+  ]);
+  STATE.warehouses = wh || [];
+  STATE.employees = emp || [];
+  if(STATE.profile.role==='SUPERVISOR' && STATE.profile.warehouse_id){
+    const w = STATE.warehouses.find(x=>x.id===STATE.profile.warehouse_id);
+    $('#whBadge').innerHTML = `<i class="fa-solid fa-warehouse"></i> ${esc(w?w.name:'Assigned Warehouse')}`;
+  }
+}
+
+/* Try session restore */
+(async function initAuth(){
+  if(!sb) return;
+  const { data:{ session } } = await sb.auth.getSession();
+  if(session && session.user){ await afterLogin(session.user); }
+})();
+
+/* ============================================================
+   NAVIGATION / SIDEBAR
+============================================================ */
+const NAV_SECTIONS = [
+  { items:[ {id:'dashboard', label:'Dashboard', icon:'fa-gauge-high', roles:['ADMIN','REQUESTOR','SUPERVISOR','HR','PAYROLL']} ] },
+  { label:'OT Management', items:[
+      {id:'newot', label:'New OT Request', icon:'fa-file-circle-plus', roles:['ADMIN','REQUESTOR','SUPERVISOR']},
+      {id:'otlist', label:'OT Requests', icon:'fa-list-check', roles:['ADMIN','REQUESTOR','SUPERVISOR','HR','PAYROLL']},
+      {id:'approval', label:'OT Approval', icon:'fa-stamp', roles:['ADMIN','SUPERVISOR']},
+  ]},
+  { label:'Master Data', items:[
+      {id:'employees', label:'Employees', icon:'fa-users', roles:['ADMIN']},
+      {id:'warehouses', label:'Warehouses', icon:'fa-warehouse', roles:['ADMIN']},
+  ]},
+  { label:'Processing', items:[
+      {id:'hr', label:'HR Endorsement', icon:'fa-file-shield', roles:['ADMIN','HR']},
+      {id:'payroll', label:'Payroll Processing', icon:'fa-money-check-dollar', roles:['ADMIN','PAYROLL']},
+  ]},
+  { label:'Reports', items:[
+      {id:'reports', label:'OT Reports', icon:'fa-chart-column', roles:['ADMIN','HR','PAYROLL','SUPERVISOR']},
+  ]},
+  { label:'Admin', items:[
+      {id:'users', label:'User Management', icon:'fa-user-gear', roles:['ADMIN']},
+      {id:'settings', label:'Settings', icon:'fa-gear', roles:['ADMIN']},
+  ]},
+];
+const PAGE_TITLES = {dashboard:'Dashboard', newot:'New OT Request', otlist:'OT Requests', approval:'OT Approval',
+  employees:'Employees', warehouses:'Warehouses', hr:'HR Endorsement', payroll:'Payroll Processing',
+  reports:'OT Reports', users:'User Management', settings:'Settings'};
+
+function buildNav(){
+  const role = STATE.profile.role;
+  const nav = $('#navMenu');
+  nav.innerHTML = NAV_SECTIONS.map(section=>{
+    const items = section.items.filter(it=>it.roles.includes(role));
+    if(!items.length) return '';
+    return `<div class="nav-group">
+      ${section.label?`<div class="nav-group-label">${section.label}</div>`:''}
+      ${items.map(it=>`<div class="nav-item" data-page="${it.id}"><i class="fa-solid ${it.icon}"></i>${it.label}</div>`).join('')}
+    </div>`;
+  }).join('');
+  $all('.nav-item', nav).forEach(el=> el.addEventListener('click', ()=>{ navigate(el.dataset.page); if(window.innerWidth<=820) $('#sidebar').classList.remove('open'); }));
+}
+
+$('#menuToggle').addEventListener('click', ()=> $('#sidebar').classList.toggle('open'));
+
+function navigate(page){
+  STATE.page = page;
+  $('#pageTitle').textContent = PAGE_TITLES[page] || page;
+  $all('.nav-item').forEach(el=> el.classList.toggle('active', el.dataset.page===page));
+  const renderers = {
+    dashboard: renderDashboard, newot: renderNewOT, otlist: renderOtList, approval: renderApproval,
+    employees: renderEmployees, warehouses: renderWarehouses, hr: renderHr, payroll: renderPayroll,
+    reports: renderReports, users: renderUsers, settings: renderSettings
+  };
+  ($('#pageContent').innerHTML = '<div class="empty-state"><span class="loader dark"></span></div>');
+  (renderers[page] || renderDashboard)();
+}
+
+/* ============================================================
+   DASHBOARD
+============================================================ */
+async function renderDashboard(){
+  if(!requireSb()) return;
+  const el = $('#pageContent');
+  const { data: rows, error } = await sb.from('ot_requests').select('*');
+  if(error){ el.innerHTML = emptyState('Could not load dashboard data.', friendlyError(error)); return; }
+  const all = rows || [];
+  const counts = {
+    total: all.length,
+    pending: all.filter(r=>r.status==='PENDING APPROVAL'||r.status==='SUBMITTED').length,
+    approved: all.filter(r=>r.status==='APPROVED').length,
+    disapproved: all.filter(r=>r.status==='DISAPPROVED').length,
+    hr: all.filter(r=>r.status==='HR ENDORSED').length,
+    payroll: all.filter(r=>r.status==='PAYROLL PROCESSED').length,
+    hours: all.reduce((s,r)=>s+(Number(r.requested_hours)||0),0).toFixed(2),
+  };
+  const cardDefs = [
+    ['TOTAL OT REQUESTS', counts.total, 'fa-file-lines', 'var(--blue-50)', 'var(--blue-600)'],
+    ['PENDING APPROVAL', counts.pending, 'fa-hourglass-half', 'var(--amber-50)', 'var(--amber-600)'],
+    ['APPROVED', counts.approved, 'fa-circle-check', 'var(--green-50)', 'var(--green-600)'],
+    ['DISAPPROVED', counts.disapproved, 'fa-circle-xmark', 'var(--red-50)', 'var(--red-600)'],
+    ['HR ENDORSED', counts.hr, 'fa-file-shield', 'var(--purple-50)', 'var(--purple-600)'],
+    ['PAYROLL PROCESSED', counts.payroll, 'fa-money-check-dollar', 'var(--teal-50)', 'var(--teal-600)'],
+    ['TOTAL OT HOURS', counts.hours, 'fa-clock', 'var(--slate-100)', 'var(--navy-800)'],
+  ];
+  el.innerHTML = `
+    <div class="cards-grid">
+      ${cardDefs.map(([label,val,icon,bg,fg])=>`
+        <div class="stat-card">
+          <div class="icon" style="background:${bg};color:${fg}"><i class="fa-solid ${icon}"></i></div>
+          <div class="label">${label}</div>
+          <div class="value">${val}</div>
+        </div>`).join('')}
+    </div>
+    <div class="charts-grid">
+      <div class="chart-card"><h3>OT Requests by Warehouse</h3><div class="chart-wrap"><canvas id="chartWarehouse"></canvas></div></div>
+      <div class="chart-card"><h3>OT Status Distribution</h3><div class="chart-wrap"><canvas id="chartStatus"></canvas></div></div>
+      <div class="chart-card"><h3>Monthly OT Trend (Hours)</h3><div class="chart-wrap"><canvas id="chartTrend"></canvas></div></div>
+      <div class="chart-card"><h3>Department OT Hours</h3><div class="chart-wrap"><canvas id="chartDept"></canvas></div></div>
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h3>Recent OT Requests</h3></div>
+      <div class="panel-body table-wrap">
+        <table><thead><tr><th>Series</th><th>Employee</th><th>Warehouse</th><th>OT Date</th><th>Hours</th><th>Status</th></tr></thead>
+        <tbody>${
+          all.slice().sort((a,b)=> new Date(b.created_at)-new Date(a.created_at)).slice(0,8).map(r=>`
+          <tr><td class="mono">${esc(r.ot_series_no)}</td><td>${esc(r.employee_name)}</td><td>${whName(r.warehouse_id)}</td>
+          <td>${fmtDate(r.ot_date)}</td><td>${r.requested_hours}</td><td>${statusBadge(r.status)}</td></tr>`).join('') || `<tr><td colspan="6" class="empty-state">No OT requests yet.</td></tr>`
+        }</tbody></table>
+      </div>
+    </div>`;
+
+  drawCharts(all);
+}
+
+function whName(id){ const w = STATE.warehouses.find(x=>x.id===id); return w? esc(w.name) : '—'; }
+function statusBadge(status){ return `<span class="badge ${STATUS_BADGE[status]||''}">${esc(status)}</span>`; }
+function emptyState(title, sub){ return `<div class="empty-state"><i class="fa-solid fa-triangle-exclamation"></i><div style="font-weight:600;">${esc(title)}</div><div style="font-size:12.5px;">${esc(sub||'')}</div></div>`; }
+
+function drawCharts(all){
+  Object.values(STATE.charts).forEach(c=>c && c.destroy());
+  const palette = ['#f59e0b','#2563a8','#1a9c5c','#d94a3f','#7c4fd1','#0e8f8a','#26314a','#c9d2e0'];
+
+  // by warehouse
+  const whLabels = STATE.warehouses.map(w=>w.name);
+  const whCounts = STATE.warehouses.map(w=> all.filter(r=>r.warehouse_id===w.id).length);
+  STATE.charts.wh = new Chart($('#chartWarehouse'), {type:'bar', data:{labels:whLabels, datasets:[{data:whCounts, backgroundColor:'#f59e0b', borderRadius:4}]},
+    options:{plugins:{legend:{display:false}}, scales:{y:{beginAtZero:true, ticks:{precision:0}}}}});
+
+  // status distribution
+  const statusList = ['PENDING APPROVAL','APPROVED','DISAPPROVED','HR ENDORSED','PAYROLL PROCESSED'];
+  const statusCounts = statusList.map(s=> all.filter(r=>r.status===s).length);
+  STATE.charts.status = new Chart($('#chartStatus'), {type:'doughnut', data:{labels:statusList, datasets:[{data:statusCounts, backgroundColor:palette}]},
+    options:{plugins:{legend:{position:'bottom', labels:{boxWidth:10,font:{size:10}}}}}});
+
+  // monthly trend
+  const monthMap = {};
+  all.forEach(r=>{ if(!r.ot_date) return; const m = r.ot_date.slice(0,7); monthMap[m] = (monthMap[m]||0) + (Number(r.requested_hours)||0); });
+  const months = Object.keys(monthMap).sort();
+  STATE.charts.trend = new Chart($('#chartTrend'), {type:'line', data:{labels:months, datasets:[{data:months.map(m=>monthMap[m]), borderColor:'#2563a8', backgroundColor:'rgba(37,99,168,.12)', fill:true, tension:.3}]},
+    options:{plugins:{legend:{display:false}}, scales:{y:{beginAtZero:true}}}});
+
+  // department
+  const deptMap = {};
+  all.forEach(r=>{ const d = r.department || 'Unspecified'; deptMap[d] = (deptMap[d]||0) + (Number(r.requested_hours)||0); });
+  const depts = Object.keys(deptMap);
+  STATE.charts.dept = new Chart($('#chartDept'), {type:'bar', data:{labels:depts, datasets:[{data:depts.map(d=>deptMap[d]), backgroundColor:'#7c4fd1', borderRadius:4}]},
+    options:{indexAxis:'y', plugins:{legend:{display:false}}, scales:{x:{beginAtZero:true}}}});
+}
+
+/* ============================================================
+   EMPLOYEES
+============================================================ */
+async function renderEmployees(){
+  const el = $('#pageContent');
+  el.innerHTML = `
+    <div class="panel">
+      <div class="panel-head">
+        <h3>Employees</h3>
+        <button class="btn btn-amber btn-sm" onclick="openEmployeeForm()"><i class="fa-solid fa-plus"></i> Add Employee</button>
+      </div>
+      <div class="panel-body">
+        <div class="toolbar">
+          <div class="search-box"><i class="fa-solid fa-magnifying-glass"></i><input id="empSearch" placeholder="Search name or number..."></div>
+          <select id="empWhFilter"><option value="">All Warehouses</option>${STATE.warehouses.map(w=>`<option value="${w.id}">${esc(w.name)}</option>`).join('')}</select>
+          <select id="empDeptFilter"><option value="">All Departments</option></select>
+          <select id="empCoFilter"><option value="">All Companies</option></select>
+        </div>
+        <div class="table-wrap" id="empTableWrap"></div>
+      </div>
+    </div>`;
+  const depts = [...new Set(STATE.employees.map(e=>e.department).filter(Boolean))];
+  const cos = [...new Set(STATE.employees.map(e=>e.company).filter(Boolean))];
+  $('#empDeptFilter').innerHTML += depts.map(d=>`<option value="${esc(d)}">${esc(d)}</option>`).join('');
+  $('#empCoFilter').innerHTML += cos.map(c=>`<option value="${esc(c)}">${esc(c)}</option>`).join('');
+  const rerender = ()=> renderEmployeeTable();
+  ['empSearch','empWhFilter','empDeptFilter','empCoFilter'].forEach(id=> $('#'+id).addEventListener('input', rerender));
+  renderEmployeeTable();
+}
+function renderEmployeeTable(){
+  const q = ($('#empSearch').value||'').toLowerCase();
+  const wh = $('#empWhFilter').value, dept = $('#empDeptFilter').value, co = $('#empCoFilter').value;
+  let rows = STATE.employees.filter(e=>{
+    const name = `${e.first_name} ${e.last_name}`.toLowerCase();
+    if(q && !name.includes(q) && !(e.employee_number||'').toLowerCase().includes(q)) return false;
+    if(wh && e.warehouse_id!==wh) return false;
+    if(dept && e.department!==dept) return false;
+    if(co && e.company!==co) return false;
+    return true;
+  });
+  $('#empTableWrap').innerHTML = `
+    <table><thead><tr><th>Emp #</th><th>Name</th><th>Company</th><th>Department</th><th>Position</th><th>Warehouse</th><th>Status</th><th></th></tr></thead>
+    <tbody>${rows.map(e=>`
+      <tr>
+        <td class="mono">${esc(e.employee_number)}</td>
+        <td>${esc(e.first_name)} ${esc(e.last_name)}</td>
+        <td>${esc(e.company||'—')}</td><td>${esc(e.department||'—')}</td><td>${esc(e.position||'—')}</td>
+        <td>${whName(e.warehouse_id)}</td>
+        <td>${e.is_active?'<span class="badge badge-approved">Active</span>':'<span class="badge badge-cancelled">Inactive</span>'}</td>
+        <td style="white-space:nowrap;">
+          <button class="btn btn-outline btn-sm" onclick='openEmployeeForm(${JSON.stringify(e.id)})'><i class="fa-solid fa-pen"></i></button>
+          <button class="btn ${e.is_active?'btn-red':'btn-green'} btn-sm" onclick="toggleEmployee('${e.id}', ${!e.is_active})">${e.is_active?'Deactivate':'Activate'}</button>
+        </td>
+      </tr>`).join('') || `<tr><td colspan="8" class="empty-state">No employees found.</td></tr>`}</tbody></table>`;
+}
+async function toggleEmployee(id, activate){
+  if(!requireSb()) return;
+  try{
+    const {error} = await sb.from('employees').update({is_active:activate, updated_at:new Date().toISOString()}).eq('id', id);
+    if(error) throw error;
+    await loadMasterData(); renderEmployeeTable();
+    toast(activate?'Employee activated.':'Employee deactivated.', 'success');
+  }catch(e){ toast(friendlyError(e),'error'); }
+}
+function openEmployeeForm(id){
+  const emp = id ? STATE.employees.find(e=>e.id===id) : null;
+  openModal({
+    title: emp? 'Edit Employee' : 'Add Employee',
+    bodyHtml: `
+      <div class="form-grid">
+        <div class="field"><label>Employee Number *</label><input id="fEmpNo" value="${esc(emp?.employee_number||'')}"></div>
+        <div class="field"><label>Employment Status</label>
+          <select id="fEmpStatus"><option ${emp?.employment_status==='REGULAR'?'selected':''}>REGULAR</option><option ${emp?.employment_status==='PROBATIONARY'?'selected':''}>PROBATIONARY</option><option ${emp?.employment_status==='CONTRACTUAL'?'selected':''}>CONTRACTUAL</option></select>
+        </div>
+        <div class="field"><label>First Name *</label><input id="fFirst" value="${esc(emp?.first_name||'')}"></div>
+        <div class="field"><label>Last Name *</label><input id="fLast" value="${esc(emp?.last_name||'')}"></div>
+        <div class="field"><label>Company</label><input id="fCompany" value="${esc(emp?.company||'')}"></div>
+        <div class="field"><label>Department</label><input id="fDept" value="${esc(emp?.department||'')}"></div>
+        <div class="field"><label>Position</label><input id="fPos" value="${esc(emp?.position||'')}"></div>
+        <div class="field"><label>Warehouse</label>
+          <select id="fWh"><option value="">— Select —</option>${STATE.warehouses.map(w=>`<option value="${w.id}" ${emp?.warehouse_id===w.id?'selected':''}>${esc(w.name)}</option>`).join('')}</select>
+        </div>
+        <div class="field full"><label>Immediate Superior / Manager</label><input id="fMgr" value="${esc(emp?.manager_name||'')}"></div>
+      </div>`,
+    footHtml: `<button class="btn btn-outline" onclick="closeModal()">Cancel</button><button class="btn btn-amber" id="saveEmpBtn">Save Employee</button>`
+  });
+  $('#saveEmpBtn').onclick = async ()=>{
+    if(!requireSb()) return;
+    const payload = {
+      employee_number: $('#fEmpNo').value.trim(), first_name: $('#fFirst').value.trim(), last_name: $('#fLast').value.trim(),
+      company: $('#fCompany').value.trim(), department: $('#fDept').value.trim(), position: $('#fPos').value.trim(),
+      warehouse_id: $('#fWh').value || null, manager_name: $('#fMgr').value.trim(), employment_status: $('#fEmpStatus').value,
+      updated_at: new Date().toISOString()
+    };
+    if(!payload.employee_number || !payload.first_name || !payload.last_name){ toast('Employee number and name are required.','error'); return; }
+    $('#saveEmpBtn').innerHTML = '<span class="loader"></span>';
+    try{
+      let error;
+      if(emp){ ({error} = await sb.from('employees').update(payload).eq('id', emp.id)); }
+      else{ ({error} = await sb.from('employees').insert(payload)); }
+      if(error) throw error;
+      await loadMasterData(); closeModal(); renderEmployees();
+      toast('Employee saved.', 'success');
+    }catch(e){ toast(friendlyError(e),'error'); $('#saveEmpBtn').textContent='Save Employee'; }
+  };
+}
+
+/* ============================================================
+   WAREHOUSES
+============================================================ */
+async function renderWarehouses(){
+  const el = $('#pageContent');
+  el.innerHTML = `
+    <div class="panel">
+      <div class="panel-head"><h3>Warehouses</h3><button class="btn btn-amber btn-sm" onclick="openWarehouseForm()"><i class="fa-solid fa-plus"></i> Add Warehouse</button></div>
+      <div class="panel-body table-wrap">
+        <table><thead><tr><th>Name</th><th>Code</th><th>Status</th><th></th></tr></thead>
+        <tbody>${STATE.warehouses.map(w=>`
+          <tr><td>${esc(w.name)}</td><td class="mono">${esc(w.code)}</td>
+          <td>${w.is_active?'<span class="badge badge-approved">Active</span>':'<span class="badge badge-cancelled">Inactive</span>'}</td>
+          <td><button class="btn btn-outline btn-sm" onclick='openWarehouseForm(${JSON.stringify(w.id)})'><i class="fa-solid fa-pen"></i></button></td></tr>`).join('') || `<tr><td colspan="4" class="empty-state">No warehouses yet.</td></tr>`}
+        </tbody></table>
+      </div>
+    </div>`;
+}
+function openWarehouseForm(id){
+  const w = id? STATE.warehouses.find(x=>x.id===id) : null;
+  openModal({
+    title: w? 'Edit Warehouse':'Add Warehouse',
+    bodyHtml: `<div class="form-grid">
+      <div class="field"><label>Warehouse Name *</label><input id="fWhName" value="${esc(w?.name||'')}"></div>
+      <div class="field"><label>Code *</label><input id="fWhCode" maxlength="6" style="text-transform:uppercase" value="${esc(w?.code||'')}"></div>
+      <div class="field"><label>Status</label><select id="fWhActive"><option value="true" ${w?.is_active!==false?'selected':''}>Active</option><option value="false" ${w?.is_active===false?'selected':''}>Inactive</option></select></div>
+    </div>`,
+    footHtml: `<button class="btn btn-outline" onclick="closeModal()">Cancel</button><button class="btn btn-amber" id="saveWhBtn">Save Warehouse</button>`
+  });
+  $('#saveWhBtn').onclick = async ()=>{
+    if(!requireSb()) return;
+    const payload = { name: $('#fWhName').value.trim(), code: $('#fWhCode').value.trim().toUpperCase(), is_active: $('#fWhActive').value==='true', updated_at:new Date().toISOString() };
+    if(!payload.name || !payload.code){ toast('Name and code are required.','error'); return; }
+    try{
+      let error;
+      if(w){ ({error} = await sb.from('warehouses').update(payload).eq('id', w.id)); }
+      else{ ({error} = await sb.from('warehouses').insert(payload)); }
+      if(error) throw error;
+      await loadMasterData(); closeModal(); renderWarehouses();
+      toast('Warehouse saved.', 'success');
+    }catch(e){ toast(friendlyError(e),'error'); }
+  };
+}
+
+/* ============================================================
+   NEW OT REQUEST
+============================================================ */
+function renderNewOT(){
+  const el = $('#pageContent');
+  const activeEmployees = STATE.employees.filter(e=>e.is_active);
+  el.innerHTML = `
+    <div class="panel">
+      <div class="panel-body">
+        <div style="text-align:center;margin-bottom:6px;">
+          <div style="font-size:10.5px;color:var(--slate-500);letter-spacing:.04em;">FORM NO. AHR010-FRM.OT-09-01-19 BAESA</div>
+          <div style="font-weight:800;font-size:16px;margin-top:4px;">SYSU Group of Companies</div>
+          <div style="font-weight:600;font-size:13px;color:var(--slate-600);">Request for OT Work</div>
+        </div>
+
+        <div class="section-title">Employee Information</div>
+        <div class="form-grid">
+          <div class="field full"><label>Employee *</label>
+            <select id="otEmp"><option value="">— Select Employee —</option>${activeEmployees.map(e=>`<option value="${e.id}">${esc(e.first_name)} ${esc(e.last_name)} — ${esc(e.employee_number)}</option>`).join('')}</select>
+          </div>
+          <div class="field"><label>Employee Number</label><input id="otEmpNo" disabled></div>
+          <div class="field"><label>Company</label><input id="otCompany" disabled></div>
+          <div class="field"><label>Department</label><input id="otDept" disabled></div>
+          <div class="field"><label>Warehouse</label><input id="otWh" disabled></div>
+          <div class="field"><label>Position</label><input id="otPos" disabled></div>
+          <div class="field"><label>Immediate Superior / Manager</label><input id="otMgr" disabled></div>
+        </div>
+
+        <div class="section-title">Regular Working Schedule</div>
+        <div class="form-grid">
+          <div class="field"><label>From</label><input type="time" id="otRegFrom"></div>
+          <div class="field"><label>To</label><input type="time" id="otRegTo"></div>
+          <div class="field full"><label>Actual Time In</label><input type="time" id="otActualIn"></div>
+        </div>
+
+        <div class="section-title">OT Details</div>
+        <div class="form-grid">
+          <div class="field"><label>Date of OT *</label><input type="date" id="otDate"></div>
+          <div class="field"></div>
+          <div class="field"><label>OT Start Time *</label><input type="time" id="otStart"></div>
+          <div class="field"><label>OT End Time *</label><input type="time" id="otEnd"></div>
+          <div class="field full">
+            <label>Requested OT Hours</label>
+            <div class="hours-pill" id="otHoursPill">0.00 Hours</div>
+          </div>
+        </div>
+
+        <div class="section-title">Nature of OT Work</div>
+        <div class="form-grid">
+          <div class="field full"><textarea id="otNature" rows="4" placeholder="e.g. Picking, Checking, Loading, Inventory, Replenishment, Dispatching, Encoding, or other warehouse activities" required></textarea></div>
+        </div>
+
+        <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:20px;">
+          <button class="btn btn-outline" onclick="navigate('dashboard')">Cancel</button>
+          <button class="btn btn-amber" id="submitOtBtn"><i class="fa-solid fa-paper-plane"></i> Submit OT Request</button>
+        </div>
+      </div>
+    </div>`;
+
+  const empSel = $('#otEmp');
+  empSel.addEventListener('change', ()=>{
+    const emp = STATE.employees.find(e=>e.id===empSel.value);
+    $('#otEmpNo').value = emp?.employee_number || '';
+    $('#otCompany').value = emp?.company || '';
+    $('#otDept').value = emp?.department || '';
+    $('#otWh').value = emp ? (STATE.warehouses.find(w=>w.id===emp.warehouse_id)?.name || '') : '';
+    $('#otPos').value = emp?.position || '';
+    $('#otMgr').value = emp?.manager_name || '';
+  });
+  const recalc = ()=>{
+    const h = calcHours($('#otDate').value, $('#otStart').value, $('#otEnd').value);
+    $('#otHoursPill').textContent = h.toFixed(2) + ' Hours';
+  };
+  ['otDate','otStart','otEnd'].forEach(id=> $('#'+id).addEventListener('input', recalc));
+
+  $('#submitOtBtn').addEventListener('click', submitOtRequest);
+}
+
+async function submitOtRequest(){
+  if(!requireSb()) return;
+  const emp = STATE.employees.find(e=>e.id===$('#otEmp').value);
+  const otDate = $('#otDate').value, otStart = $('#otStart').value, otEnd = $('#otEnd').value, nature = $('#otNature').value.trim();
+  if(!emp){ toast('Please select an employee.','error'); return; }
+  if(!otDate || !otStart || !otEnd){ toast('Date of OT, OT start and end time are required.','error'); return; }
+  if(!nature){ toast('Nature of OT Work is required.','error'); return; }
+  const wh = STATE.warehouses.find(w=>w.id===emp.warehouse_id);
+  if(!wh){ toast('This employee has no warehouse assigned.','error'); return; }
+  const hours = calcHours(otDate, otStart, otEnd);
+
+  const btn = $('#submitOtBtn'); btn.innerHTML = '<span class="loader"></span>';
+  try{
+    let series;
+    const rpc = await sb.rpc('generate_ot_series', { p_warehouse_code: wh.code });
+    if(rpc.error){
+      // Fallback client-side series (not collision-proof — apply the SQL function for production use)
+      const today = otDate.replaceAll('-','');
+      const { count } = await sb.from('ot_requests').select('id', {count:'exact', head:true}).eq('warehouse_id', wh.id).gte('created_at', new Date().toISOString().slice(0,10));
+      series = `OT-${today}-${wh.code}-${String((count||0)+1).padStart(5,'0')}`;
+    } else {
+      series = rpc.data;
+    }
+
+    const payload = {
+      ot_series_no: series, employee_id: emp.id, employee_number: emp.employee_number,
+      employee_name: `${emp.first_name} ${emp.last_name}`, company: emp.company, department: emp.department,
+      position: emp.position, warehouse_id: emp.warehouse_id, manager_name: emp.manager_name,
+      reg_sched_from: $('#otRegFrom').value || null, reg_sched_to: $('#otRegTo').value || null,
+      actual_time_in: $('#otActualIn').value || null,
+      ot_date: otDate, ot_start: otStart, ot_end: otEnd, requested_hours: hours, nature_of_work: nature,
+      status: 'PENDING APPROVAL', created_by: STATE.user.id
+    };
+    const { data, error } = await sb.from('ot_requests').insert(payload).select().single();
+    if(error) throw error;
+    await logActivity(data.id, 'Created & Submitted', `OT request ${series} submitted for approval.`);
+    toast(`OT request ${series} submitted.`, 'success');
+    navigate('otlist');
+  }catch(e){
+    toast(friendlyError(e), 'error');
+    btn.innerHTML = '<i class="fa-solid fa-paper-plane"></i> Submit OT Request';
+  }
+}
+
+async function logActivity(otId, action, notes){
+  if(!sb) return;
+  await sb.from('ot_activity_log').insert({ ot_request_id: otId, action, actor_name: STATE.profile.full_name, actor_role: STATE.profile.role, notes });
+}
+
+/* ============================================================
+   OT REQUEST LIST
+============================================================ */
+let otListCache = []; let otListPage = 1; const OT_PAGE_SIZE = 10;
+
+async function renderOtList(){
+  const el = $('#pageContent');
+  el.innerHTML = `
+    <div class="panel">
+      <div class="panel-head"><h3>OT Requests</h3></div>
+      <div class="panel-body">
+        <div class="toolbar">
+          <div class="search-box"><i class="fa-solid fa-magnifying-glass"></i><input id="otlSearch" placeholder="Search OT Series / Employee"></div>
+          <select id="otlWh"><option value="">All Warehouses</option>${STATE.warehouses.map(w=>`<option value="${w.id}">${esc(w.name)}</option>`).join('')}</select>
+          <select id="otlStatus"><option value="">All Statuses</option>${Object.keys(STATUS_BADGE).map(s=>`<option>${s}</option>`).join('')}</select>
+          <select id="otlCompany"><option value="">All Companies</option></select>
+          <input type="date" id="otlFrom" title="Date From">
+          <input type="date" id="otlTo" title="Date To">
+        </div>
+        <div class="table-wrap" id="otlTableWrap"><div class="empty-state"><span class="loader dark"></span></div></div>
+        <div class="pagination" id="otlPagination"></div>
+      </div>
+    </div>`;
+  if(!requireSb()) return;
+  const { data, error } = await sb.from('ot_requests').select('*').order('created_at', {ascending:false});
+  if(error){ $('#otlTableWrap').innerHTML = emptyState('Could not load OT requests.', friendlyError(error)); return; }
+  otListCache = data || [];
+  const cos = [...new Set(otListCache.map(r=>r.company).filter(Boolean))];
+  $('#otlCompany').innerHTML += cos.map(c=>`<option value="${esc(c)}">${esc(c)}</option>`).join('');
+  ['otlSearch','otlWh','otlStatus','otlCompany','otlFrom','otlTo'].forEach(id=> $('#'+id).addEventListener('input', ()=>{ otListPage=1; drawOtList(); }));
+  otListPage = 1;
+  drawOtList();
+}
+function filteredOtList(){
+  const q = ($('#otlSearch').value||'').toLowerCase();
+  const wh = $('#otlWh').value, status = $('#otlStatus').value, co = $('#otlCompany').value;
+  const from = $('#otlFrom').value, to = $('#otlTo').value;
+  return otListCache.filter(r=>{
+    if(q && !(r.ot_series_no||'').toLowerCase().includes(q) && !(r.employee_name||'').toLowerCase().includes(q)) return false;
+    if(wh && r.warehouse_id!==wh) return false;
+    if(status && r.status!==status) return false;
+    if(co && r.company!==co) return false;
+    if(from && r.ot_date < from) return false;
+    if(to && r.ot_date > to) return false;
+    if(STATE.profile.role==='REQUESTOR' && r.created_by!==STATE.user.id) return false;
+    if(STATE.profile.role==='SUPERVISOR' && STATE.profile.warehouse_id && r.warehouse_id!==STATE.profile.warehouse_id) return false;
+    return true;
+  });
+}
+function drawOtList(){
+  const rows = filteredOtList();
+  const totalPages = Math.max(1, Math.ceil(rows.length / OT_PAGE_SIZE));
+  otListPage = Math.min(otListPage, totalPages);
+  const pageRows = rows.slice((otListPage-1)*OT_PAGE_SIZE, otListPage*OT_PAGE_SIZE);
+  $('#otlTableWrap').innerHTML = `
+    <table><thead><tr><th>OT Series</th><th>Employee</th><th>Warehouse</th><th>OT Date</th><th>Hours</th><th>Status</th><th></th></tr></thead>
+    <tbody>${pageRows.map(r=>`
+      <tr>
+        <td class="mono">${esc(r.ot_series_no)}</td><td>${esc(r.employee_name)}</td><td>${whName(r.warehouse_id)}</td>
+        <td>${fmtDate(r.ot_date)}</td><td>${r.requested_hours}</td><td>${statusBadge(r.status)}</td>
+        <td style="white-space:nowrap;">
+          <button class="btn btn-outline btn-sm" onclick="viewOt('${r.id}')" title="View"><i class="fa-solid fa-eye"></i></button>
+          <button class="btn btn-outline btn-sm" onclick="printOt('${r.id}')" title="Print"><i class="fa-solid fa-print"></i></button>
+          ${(r.status!=='CANCELLED' && (r.created_by===STATE.user.id || STATE.profile.role==='ADMIN')) ? `<button class="btn btn-red btn-sm" onclick="cancelOt('${r.id}')" title="Cancel"><i class="fa-solid fa-ban"></i></button>` : ''}
+        </td>
+      </tr>`).join('') || `<tr><td colspan="7" class="empty-state">No OT requests match your filters.</td></tr>`}
+    </tbody></table>`;
+  $('#otlPagination').innerHTML = `
+    <span>Page ${otListPage} of ${totalPages} (${rows.length} records)</span>
+    <button ${otListPage<=1?'disabled':''} onclick="otListPage--; drawOtList();"><i class="fa-solid fa-chevron-left"></i></button>
+    <button ${otListPage>=totalPages?'disabled':''} onclick="otListPage++; drawOtList();"><i class="fa-solid fa-chevron-right"></i></button>`;
+}
+async function cancelOt(id){
+  confirmModal('Cancel OT Request', 'This will mark the OT request as CANCELLED. The record is kept for audit purposes. Continue?', async ()=>{
+    const {error} = await sb.from('ot_requests').update({status:'CANCELLED', updated_at:new Date().toISOString()}).eq('id', id);
+    if(error) throw error;
+    await logActivity(id, 'Cancelled', 'OT request cancelled by ' + STATE.profile.full_name);
+    toast('OT request cancelled.', 'success');
+    renderOtList();
+  }, 'Yes, Cancel', true);
+}
+
+async function viewOt(id){
+  const { data: r, error } = await sb.from('ot_requests').select('*').eq('id', id).single();
+  if(error){ toast(friendlyError(error), 'error'); return; }
+  const { data: log } = await sb.from('ot_activity_log').select('*').eq('ot_request_id', id).order('created_at');
+  openModal({
+    large:true,
+    title: `OT Request — ${r.ot_series_no}`,
+    bodyHtml: `
+      <div class="form-grid">
+        <div class="field"><label>Employee</label><div>${esc(r.employee_name)} (${esc(r.employee_number)})</div></div>
+        <div class="field"><label>Status</label><div>${statusBadge(r.status)}</div></div>
+        <div class="field"><label>Company / Department</label><div>${esc(r.company||'—')} / ${esc(r.department||'—')}</div></div>
+        <div class="field"><label>Warehouse</label><div>${whName(r.warehouse_id)}</div></div>
+        <div class="field"><label>Regular Schedule</label><div>${r.reg_sched_from||'—'} to ${r.reg_sched_to||'—'}</div></div>
+        <div class="field"><label>Actual Time In</label><div>${r.actual_time_in||'—'}</div></div>
+        <div class="field"><label>OT Date</label><div>${fmtDate(r.ot_date)}</div></div>
+        <div class="field"><label>Requested OT</label><div>${r.ot_start} to ${r.ot_end} — <b>${r.requested_hours} hrs</b></div></div>
+        <div class="field full"><label>Nature of OT Work</label><div>${esc(r.nature_of_work)}</div></div>
+        ${r.actual_start ? `<div class="field"><label>Actual OT</label><div>${r.actual_start} to ${r.actual_end} — <b>${r.actual_hours||'—'} hrs</b></div></div>`:''}
+        ${r.approval_remarks ? `<div class="field full"><label>Approval Remarks</label><div>${esc(r.approval_remarks)} — ${esc(r.approver_name||'')}</div></div>`:''}
+        ${r.disapproval_reason ? `<div class="field full"><label>Disapproval Reason</label><div>${esc(r.disapproval_reason)} — ${esc(r.disapprover_name||'')}</div></div>`:''}
+      </div>
+      <div class="section-title">Audit Trail</div>
+      ${(log||[]).map(a=>`<div class="audit-item"><div class="audit-dot"></div><div><div class="t">${esc(a.action)}</div><div class="d">${fmtDateTime(a.created_at)} ${a.actor_name?'· By '+esc(a.actor_name):''}</div>${a.notes?`<div class="d">${esc(a.notes)}</div>`:''}</div></div>`).join('') || '<p style="font-size:13px;color:var(--slate-500);">No activity recorded.</p>'}
+    `,
+    footHtml: `<button class="btn btn-outline" onclick="closeModal()">Close</button><button class="btn btn-amber" onclick="closeModal(); printOt('${r.id}')"><i class="fa-solid fa-print"></i> Print</button>`
+  });
+}
+
+/* ============================================================
+   PRINT OT FORM
+============================================================ */
+async function printOt(id){
+  const { data: r, error } = await sb.from('ot_requests').select('*').eq('id', id).single();
+  if(error){ toast(friendlyError(error),'error'); return; }
+  $('#printArea').innerHTML = `
+    <div class="print-form">
+      <div class="pf-head">
+        <div class="formno">FORM NO. AHR010-FRM.OT-09-01-19 ${esc(whName(r.warehouse_id)).toUpperCase()}</div>
+        <h2>SYSU Group of Companies</h2>
+        <h3>Request for OT Work</h3>
+      </div>
+      <div class="pf-series">OT SERIES NO.: ${esc(r.ot_series_no)}</div>
+      <table class="pf-table">
+        <tr><td width="25%"><span class="pf-label">Employee</span><br>${esc(r.employee_name)} (${esc(r.employee_number)})</td>
+            <td width="25%"><span class="pf-label">Company</span><br>${esc(r.company||'—')}</td>
+            <td width="25%"><span class="pf-label">Dept</span><br>${esc(r.department||'—')}</td>
+            <td width="25%"><span class="pf-label">Warehouse</span><br>${whName(r.warehouse_id)}</td></tr>
+        <tr><td colspan="2"><span class="pf-label">Regular Working Schedule</span><br>${r.reg_sched_from||'____'} to ${r.reg_sched_to||'____'}</td>
+            <td colspan="2"><span class="pf-label">Actual Time In</span><br>${r.actual_time_in||'________'}</td></tr>
+        <tr><td><span class="pf-label">Date of OT</span><br>${fmtDate(r.ot_date)}</td>
+            <td colspan="3"><span class="pf-label">Time</span><br>${r.ot_start} to ${r.ot_end} &nbsp;&nbsp;(<b>${r.requested_hours} hrs</b>)</td></tr>
+        <tr><td colspan="4"><span class="pf-label">Nature of OT Work</span><br>${esc(r.nature_of_work)}</td></tr>
+        <tr><td colspan="4"><span class="pf-label">Status</span> &nbsp; ${esc(r.status)} ${r.approver_name?(' — Approved by '+esc(r.approver_name)):''}</td></tr>
+        <tr><td colspan="2"><span class="pf-label">Actual Time</span><br>${r.actual_start||'____'} to ${r.actual_end||'____'}</td>
+            <td colspan="2"><span class="pf-label">Security Guard</span><br>${esc(r.security_guard_name||'________')}</td></tr>
+        <tr><td colspan="2"><span class="pf-label">Endorsed by HR</span><br>${esc(r.hr_personnel||'________')}</td>
+            <td colspan="2"><span class="pf-label">Processed by Payroll</span><br>${esc(r.payroll_personnel||'________')}</td></tr>
+      </table>
+      <div class="pf-sig">
+        <div>Employee Signature</div>
+        <div>Immediate Superior / Manager</div>
+      </div>
+    </div>`;
+  window.print();
+}
+
+/* ============================================================
+   OT APPROVAL
+============================================================ */
+async function renderApproval(){
+  const el = $('#pageContent');
+  el.innerHTML = `<div class="panel"><div class="panel-head"><h3>OT Approval Dashboard</h3></div>
+    <div class="panel-body table-wrap" id="apprWrap"><div class="empty-state"><span class="loader dark"></span></div></div></div>`;
+  if(!requireSb()) return;
+  let q = sb.from('ot_requests').select('*').eq('status','PENDING APPROVAL').order('created_at');
+  if(STATE.profile.role==='SUPERVISOR' && STATE.profile.warehouse_id) q = q.eq('warehouse_id', STATE.profile.warehouse_id);
+  const { data, error } = await q;
+  if(error){ $('#apprWrap').innerHTML = emptyState('Could not load pending requests.', friendlyError(error)); return; }
+  const rows = data || [];
+  $('#apprWrap').innerHTML = `
+    <table><thead><tr><th>Series</th><th>Emp #</th><th>Employee</th><th>Warehouse</th><th>Dept</th><th>OT Date</th><th>Start</th><th>End</th><th>Hrs</th><th>Nature</th><th>Submitted</th><th></th></tr></thead>
+    <tbody>${rows.map(r=>`
+      <tr>
+        <td class="mono">${esc(r.ot_series_no)}</td><td>${esc(r.employee_number)}</td><td>${esc(r.employee_name)}</td>
+        <td>${whName(r.warehouse_id)}</td><td>${esc(r.department||'—')}</td><td>${fmtDate(r.ot_date)}</td>
+        <td>${r.ot_start}</td><td>${r.ot_end}</td><td>${r.requested_hours}</td>
+        <td style="max-width:180px;white-space:normal;">${esc(r.nature_of_work)}</td><td>${fmtDate(r.created_at)}</td>
+        <td style="white-space:nowrap;">
+          <button class="btn btn-outline btn-sm" onclick="viewOt('${r.id}')">View</button>
+          <button class="btn btn-green btn-sm" onclick="approveOt('${r.id}','${esc(r.ot_series_no)}')">Approve</button>
+          <button class="btn btn-red btn-sm" onclick="disapproveOt('${r.id}','${esc(r.ot_series_no)}')">Disapprove</button>
+        </td>
+      </tr>`).join('') || `<tr><td colspan="12" class="empty-state">No OT requests pending approval.</td></tr>`}
+    </tbody></table>`;
+}
+function approveOt(id, series){
+  openModal({
+    title:`Approve ${series}`,
+    bodyHtml: `<p style="font-size:14px;">Are you sure you want to <b>APPROVE</b> this OT request?</p>
+      <div class="field"><label>Approval Remarks (optional)</label><textarea id="apprRemarks" rows="3"></textarea></div>`,
+    footHtml: `<button class="btn btn-outline" onclick="closeModal()">Cancel</button><button class="btn btn-green" id="apprConfirm">Approve</button>`
+  });
+  $('#apprConfirm').onclick = async ()=>{
+    $('#apprConfirm').innerHTML = '<span class="loader"></span>';
+    try{
+      const {error} = await sb.from('ot_requests').update({
+        status:'APPROVED', approver_name: STATE.profile.full_name, approval_datetime: new Date().toISOString(),
+        approval_remarks: $('#apprRemarks').value.trim(), updated_at: new Date().toISOString()
+      }).eq('id', id);
+      if(error) throw error;
+      await logActivity(id, 'Approved', $('#apprRemarks').value.trim());
+      toast(`${series} approved.`, 'success'); closeModal(); renderApproval();
+    }catch(e){ toast(friendlyError(e),'error'); $('#apprConfirm').textContent='Approve'; }
+  };
+}
+function disapproveOt(id, series){
+  openModal({
+    title:`Disapprove ${series}`,
+    bodyHtml: `<div class="field"><label>Disapproval Reason *</label><textarea id="disReason" rows="3" required></textarea></div>`,
+    footHtml: `<button class="btn btn-outline" onclick="closeModal()">Cancel</button><button class="btn btn-red" id="disConfirm">Disapprove</button>`
+  });
+  $('#disConfirm').onclick = async ()=>{
+    const reason = $('#disReason').value.trim();
+    if(!reason){ toast('A disapproval reason is required.','error'); return; }
+    $('#disConfirm').innerHTML = '<span class="loader"></span>';
+    try{
+      const {error} = await sb.from('ot_requests').update({
+        status:'DISAPPROVED', disapprover_name: STATE.profile.full_name, disapproval_datetime: new Date().toISOString(),
+        disapproval_reason: reason, updated_at: new Date().toISOString()
+      }).eq('id', id);
+      if(error) throw error;
+      await logActivity(id, 'Disapproved', reason);
+      toast(`${series} disapproved.`, 'success'); closeModal(); renderApproval();
+    }catch(e){ toast(friendlyError(e),'error'); $('#disConfirm').textContent='Disapprove'; }
+  };
+}
+
+/* ============================================================
+   HR ENDORSEMENT
+============================================================ */
+async function renderHr(){
+  const el = $('#pageContent');
+  el.innerHTML = `<div class="panel"><div class="panel-head"><h3>HR Endorsement</h3></div>
+    <div class="panel-body table-wrap" id="hrWrap"><div class="empty-state"><span class="loader dark"></span></div></div></div>`;
+  if(!requireSb()) return;
+  const { data, error } = await sb.from('ot_requests').select('*').eq('status','APPROVED').order('approval_datetime');
+  if(error){ $('#hrWrap').innerHTML = emptyState('Could not load approved OT.', friendlyError(error)); return; }
+  const rows = data || [];
+  $('#hrWrap').innerHTML = `
+    <table><thead><tr><th>Series</th><th>Employee</th><th>Warehouse</th><th>OT Date</th><th>Hrs</th><th>Approved By</th><th></th></tr></thead>
+    <tbody>${rows.map(r=>`
+      <tr><td class="mono">${esc(r.ot_series_no)}</td><td>${esc(r.employee_name)}</td><td>${whName(r.warehouse_id)}</td>
+      <td>${fmtDate(r.ot_date)}</td><td>${r.requested_hours}</td><td>${esc(r.approver_name||'—')}</td>
+      <td><button class="btn btn-outline btn-sm" onclick="viewOt('${r.id}')">View</button>
+      <button class="btn btn-amber btn-sm" onclick="endorseOt('${r.id}','${esc(r.ot_series_no)}')">Endorse to Payroll</button></td></tr>`).join('') || `<tr><td colspan="7" class="empty-state">No approved OT records awaiting HR endorsement.</td></tr>`}</tbody></table>`;
+}
+function endorseOt(id, series){
+  openModal({
+    title:`Endorse ${series}`,
+    bodyHtml: `<div class="field"><label>HR Personnel</label><input id="hrPersonnel" value="${esc(STATE.profile.full_name)}"></div>
+      <div class="field"><label>Remarks (optional)</label><textarea id="hrRemarks" rows="3"></textarea></div>`,
+    footHtml: `<button class="btn btn-outline" onclick="closeModal()">Cancel</button><button class="btn btn-amber" id="hrConfirm">Endorse to Payroll</button>`
+  });
+  $('#hrConfirm').onclick = async ()=>{
+    $('#hrConfirm').innerHTML = '<span class="loader"></span>';
+    try{
+      const {error} = await sb.from('ot_requests').update({
+        status:'HR ENDORSED', hr_personnel: $('#hrPersonnel').value.trim(), hr_datetime: new Date().toISOString(),
+        hr_remarks: $('#hrRemarks').value.trim(), updated_at: new Date().toISOString()
+      }).eq('id', id);
+      if(error) throw error;
+      await logActivity(id, 'HR Endorsed', $('#hrRemarks').value.trim());
+      toast(`${series} endorsed to payroll.`, 'success'); closeModal(); renderHr();
+    }catch(e){ toast(friendlyError(e),'error'); $('#hrConfirm').textContent='Endorse to Payroll'; }
+  };
+}
+
+/* ============================================================
+   PAYROLL PROCESSING
+============================================================ */
+async function renderPayroll(){
+  const el = $('#pageContent');
+  el.innerHTML = `<div class="panel"><div class="panel-head"><h3>Payroll Processing</h3></div>
+    <div class="panel-body table-wrap" id="payWrap"><div class="empty-state"><span class="loader dark"></span></div></div></div>`;
+  if(!requireSb()) return;
+  const { data, error } = await sb.from('ot_requests').select('*').eq('status','HR ENDORSED').order('hr_datetime');
+  if(error){ $('#payWrap').innerHTML = emptyState('Could not load HR-endorsed OT.', friendlyError(error)); return; }
+  const rows = data || [];
+  $('#payWrap').innerHTML = `
+    <table><thead><tr><th>Series</th><th>Employee</th><th>Warehouse</th><th>OT Date</th><th>Hrs</th><th>HR Endorsed By</th><th></th></tr></thead>
+    <tbody>${rows.map(r=>`
+      <tr><td class="mono">${esc(r.ot_series_no)}</td><td>${esc(r.employee_name)}</td><td>${whName(r.warehouse_id)}</td>
+      <td>${fmtDate(r.ot_date)}</td><td>${r.requested_hours}</td><td>${esc(r.hr_personnel||'—')}</td>
+      <td><button class="btn btn-outline btn-sm" onclick="viewOt('${r.id}')">View</button>
+      <button class="btn btn-green btn-sm" onclick="processOt('${r.id}','${esc(r.ot_series_no)}')">Mark as Processed</button></td></tr>`).join('') || `<tr><td colspan="7" class="empty-state">No records awaiting payroll processing.</td></tr>`}</tbody></table>`;
+}
+function processOt(id, series){
+  openModal({
+    title:`Process ${series}`,
+    bodyHtml: `<div class="field"><label>Payroll Personnel</label><input id="payPersonnel" value="${esc(STATE.profile.full_name)}"></div>
+      <div class="field"><label>Remarks (optional)</label><textarea id="payRemarks" rows="3"></textarea></div>`,
+    footHtml: `<button class="btn btn-outline" onclick="closeModal()">Cancel</button><button class="btn btn-green" id="payConfirm">Mark as Processed</button>`
+  });
+  $('#payConfirm').onclick = async ()=>{
+    $('#payConfirm').innerHTML = '<span class="loader"></span>';
+    try{
+      const {error} = await sb.from('ot_requests').update({
+        status:'PAYROLL PROCESSED', payroll_personnel: $('#payPersonnel').value.trim(), payroll_datetime: new Date().toISOString(),
+        payroll_remarks: $('#payRemarks').value.trim(), updated_at: new Date().toISOString()
+      }).eq('id', id);
+      if(error) throw error;
+      await logActivity(id, 'Payroll Processed', $('#payRemarks').value.trim());
+      toast(`${series} marked as processed.`, 'success'); closeModal(); renderPayroll();
+    }catch(e){ toast(friendlyError(e),'error'); $('#payConfirm').textContent='Mark as Processed'; }
+  };
+}
+
+/* ============================================================
+   REPORTS
+============================================================ */
+async function renderReports(){
+  const el = $('#pageContent');
+  el.innerHTML = `
+    <div class="panel">
+      <div class="panel-head">
+        <h3>OT Reports</h3>
+        <button class="btn btn-outline btn-sm" onclick="window.print()"><i class="fa-solid fa-print"></i> Print</button>
+        <button class="btn btn-amber btn-sm" onclick="exportReportCsv()"><i class="fa-solid fa-file-csv"></i> Export CSV</button>
+      </div>
+      <div class="panel-body">
+        <div class="toolbar">
+          <input type="date" id="repFrom" title="Date From"><input type="date" id="repTo" title="Date To">
+          <select id="repWh"><option value="">All Warehouses</option>${STATE.warehouses.map(w=>`<option value="${w.id}">${esc(w.name)}</option>`).join('')}</select>
+          <select id="repDept"><option value="">All Departments</option>${[...new Set(STATE.employees.map(e=>e.department).filter(Boolean))].map(d=>`<option>${esc(d)}</option>`).join('')}</select>
+          <select id="repStatus"><option value="">All Statuses</option>${Object.keys(STATUS_BADGE).map(s=>`<option>${s}</option>`).join('')}</select>
+          <div class="search-box"><i class="fa-solid fa-magnifying-glass"></i><input id="repEmp" placeholder="Employee name"></div>
+        </div>
+        <div class="table-wrap" id="repWrap"><div class="empty-state"><span class="loader dark"></span></div></div>
+      </div>
+    </div>`;
+  if(!requireSb()) return;
+  const { data, error } = await sb.from('ot_requests').select('*').order('ot_date', {ascending:false});
+  if(error){ $('#repWrap').innerHTML = emptyState('Could not load report data.', friendlyError(error)); return; }
+  window._reportCache = data || [];
+  ['repFrom','repTo','repWh','repDept','repStatus','repEmp'].forEach(id=> $('#'+id).addEventListener('input', drawReport));
+  drawReport();
+}
+function filteredReport(){
+  const from=$('#repFrom').value, to=$('#repTo').value, wh=$('#repWh').value, dept=$('#repDept').value, status=$('#repStatus').value, emp=($('#repEmp').value||'').toLowerCase();
+  return (window._reportCache||[]).filter(r=>{
+    if(from && r.ot_date<from) return false;
+    if(to && r.ot_date>to) return false;
+    if(wh && r.warehouse_id!==wh) return false;
+    if(dept && r.department!==dept) return false;
+    if(status && r.status!==status) return false;
+    if(emp && !(r.employee_name||'').toLowerCase().includes(emp)) return false;
+    return true;
+  });
+}
+const REPORT_COLS = [
+  ['ot_series_no','OT Series'], ['employee_number','Emp No.'], ['employee_name','Employee'], ['company','Company'],
+  ['__wh','Warehouse'], ['department','Department'], ['position','Position'], ['ot_date','OT Date'],
+  ['__regsched','Reg. Schedule'], ['ot_start','OT Start'], ['ot_end','OT End'], ['requested_hours','Req. Hrs'],
+  ['actual_start','Actual Start'], ['actual_end','Actual End'], ['actual_hours','Actual Hrs'], ['nature_of_work','Nature of Work'],
+  ['status','Status'], ['approver_name','Approved By'], ['approval_datetime','Approved Date'],
+  ['hr_personnel','HR Endorsed By'], ['payroll_personnel','Payroll Processed By']
+];
+function reportCell(r, key){
+  if(key==='__wh') return whName(r.warehouse_id);
+  if(key==='__regsched') return `${r.reg_sched_from||''} - ${r.reg_sched_to||''}`;
+  if(key==='ot_date') return fmtDate(r.ot_date);
+  if(key==='approval_datetime') return r.approval_datetime? fmtDateTime(r.approval_datetime):'—';
+  return r[key] ?? '—';
+}
+function drawReport(){
+  const rows = filteredReport();
+  $('#repWrap').innerHTML = `
+    <table><thead><tr>${REPORT_COLS.map(c=>`<th>${c[1]}</th>`).join('')}</tr></thead>
+    <tbody>${rows.map(r=>`<tr>${REPORT_COLS.map(c=> c[0]==='status' ? `<td>${statusBadge(r.status)}</td>` : `<td>${esc(reportCell(r,c[0]))}</td>`).join('')}</tr>`).join('') || `<tr><td colspan="${REPORT_COLS.length}" class="empty-state">No data for selected filters.</td></tr>`}</tbody></table>`;
+}
+function exportReportCsv(){
+  const rows = filteredReport();
+  const header = REPORT_COLS.map(c=>c[1]).join(',');
+  const lines = rows.map(r=> REPORT_COLS.map(c=>{
+    let v = reportCell(r,c[0]); v = String(v).replace(/"/g,'""');
+    return `"${v}"`;
+  }).join(','));
+  const csv = [header, ...lines].join('\n');
+  const blob = new Blob([csv], {type:'text/csv;charset=utf-8;'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = `ot-report-${new Date().toISOString().slice(0,10)}.csv`;
+  document.body.appendChild(a); a.click(); a.remove();
+  URL.revokeObjectURL(url);
+  toast('CSV exported.', 'success');
+}
+
+/* ============================================================
+   USER MANAGEMENT (ADMIN)
+============================================================ */
+async function renderUsers(){
+  const el = $('#pageContent');
+  el.innerHTML = `<div class="panel"><div class="panel-head">
+      <h3>User Management</h3>
+      <button class="btn btn-amber btn-sm" onclick="openUserForm()"><i class="fa-solid fa-user-plus"></i> Add User</button>
+    </div>
+    <div class="panel-body">
+      <div class="toolbar"><div class="search-box"><i class="fa-solid fa-magnifying-glass"></i><input id="userSearch" placeholder="Search name or username..."></div></div>
+      <div class="table-wrap" id="userWrap"><div class="empty-state"><span class="loader dark"></span></div></div>
+    </div></div>`;
+  if(!requireSb()) return;
+  const { data, error } = await sb.from('user_profiles').select('*').order('full_name');
+  if(error){ $('#userWrap').innerHTML = emptyState('Could not load users.', friendlyError(error)); return; }
+  window._userCache = data || [];
+  $('#userSearch').addEventListener('input', drawUserTable);
+  drawUserTable();
+}
+function drawUserTable(){
+  const q = ($('#userSearch').value||'').toLowerCase();
+  const rows = (window._userCache||[]).filter(u=> !q || u.full_name.toLowerCase().includes(q) || u.username.toLowerCase().includes(q));
+  $('#userWrap').innerHTML = `
+    <table><thead><tr><th>Username</th><th>Name</th><th>Role</th><th>Warehouse</th><th>Status</th><th></th></tr></thead>
+    <tbody>${rows.map(u=>`
+      <tr><td class="mono">${esc(u.username)}</td><td>${esc(u.full_name)}</td><td>${esc(ROLE_LABELS[u.role]||u.role)}</td><td>${whName(u.warehouse_id)}</td>
+      <td>${u.is_active?'<span class="badge badge-approved">Active</span>':'<span class="badge badge-cancelled">Inactive</span>'}</td>
+      <td><button class="btn btn-outline btn-sm" onclick='openUserForm(${JSON.stringify(u.id)})'><i class="fa-solid fa-pen"></i></button></td></tr>`).join('') || `<tr><td colspan="6" class="empty-state">No user profiles yet.</td></tr>`}</tbody></table>`;
+}
+
+function openUserForm(id){
+  if(id){
+    const u = (window._userCache||[]).find(x=>x.id===id);
+    renderUserFormModal(u);
+  } else {
+    renderUserFormModal(null);
+  }
+}
+
+function renderUserFormModal(u){
+  const isNew = !u;
+  openModal({
+    title: isNew ? 'Add User' : 'Edit User',
+    bodyHtml: `
+      <div class="form-grid">
+        <div class="field full"><label>Full Name *</label><input id="uName" value="${esc(u?.full_name||'')}"></div>
+        <div class="field"><label>Username * ${isNew?'':'(cannot be changed)'}</label>
+          <input id="uUsername" value="${esc(u?.username||'')}" placeholder="AnthonySanchez" ${isNew?'':'disabled'}>
+        </div>
+        ${isNew ? `<div class="field"><label>Temporary Password *</label><input id="uPassword" type="password" placeholder="Min. 6 characters"></div>` : ''}
+        <div class="field"><label>Role</label><select id="uRole">${Object.keys(ROLE_LABELS).map(r=>`<option value="${r}" ${u?.role===r?'selected':''}>${ROLE_LABELS[r]}</option>`).join('')}</select></div>
+        <div class="field"><label>Warehouse</label><select id="uWh"><option value="">— None —</option>${STATE.warehouses.map(w=>`<option value="${w.id}" ${u?.warehouse_id===w.id?'selected':''}>${esc(w.name)}</option>`).join('')}</select></div>
+        <div class="field"><label>Status</label><select id="uActive"><option value="true" ${u?.is_active!==false?'selected':''}>Active</option><option value="false" ${u?.is_active===false?'selected':''}>Inactive</option></select></div>
+      </div>
+      ${isNew ? `<p style="font-size:11.5px;color:var(--slate-500);margin-top:10px;">The user signs in with just the username above and this password — no email required.</p>` : ''}
+    `,
+    footHtml: `<button class="btn btn-outline" onclick="closeModal()">Cancel</button><button class="btn btn-amber" id="uSave">${isNew?'Create User':'Save'}</button>`
+  });
+
+  $('#uSave').onclick = async ()=>{
+    const fullName = $('#uName').value.trim();
+    const username = $('#uUsername').value.trim();
+    const role = $('#uRole').value;
+    const warehouseId = $('#uWh').value || null;
+    const isActive = $('#uActive').value === 'true';
+    if(!fullName || !username){ toast('Full name and username are required.', 'error'); return; }
+
+    $('#uSave').innerHTML = '<span class="loader"></span>';
+    try{
+      if(isNew){
+        const password = $('#uPassword').value;
+        if(!password || password.length < 6){ toast('Temporary password must be at least 6 characters.', 'error'); $('#uSave').textContent='Create User'; return; }
+        // Use a throwaway client so signing up the new user doesn't replace the admin's own session.
+        const scratch = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { auth: { persistSession:false, autoRefreshToken:false } });
+        const { data: signUpData, error: signUpErr } = await scratch.auth.signUp({ email: usernameToEmail(username), password });
+        if(signUpErr) throw signUpErr;
+        const newUserId = signUpData.user?.id;
+        if(!newUserId) throw new Error('Account created but no user id was returned.');
+        const { error: profErr } = await sb.from('user_profiles').insert({
+          id: newUserId, username: username, full_name: fullName, role, warehouse_id: warehouseId, is_active: isActive
+        });
+        if(profErr) throw profErr;
+        toast(`User "${username}" created.`, 'success');
+      } else {
+        const { error } = await sb.from('user_profiles').update({
+          full_name: fullName, role, warehouse_id: warehouseId, is_active: isActive, updated_at: new Date().toISOString()
+        }).eq('id', u.id);
+        if(error) throw error;
+        toast('User updated.', 'success');
+      }
+      closeModal();
+      renderUsers();
+    }catch(e){
+      const msg = /already registered|already exists/i.test(e.message||'') ? 'That username is already taken.' : friendlyError(e);
+      toast(msg, 'error');
+      $('#uSave').textContent = isNew ? 'Create User' : 'Save';
+    }
+  };
+}
+
+/* ============================================================
+   SETTINGS
+============================================================ */
+function renderSettings(){
+  const el = $('#pageContent');
+  el.innerHTML = `<div class="panel"><div class="panel-head"><h3>Settings</h3></div>
+    <div class="panel-body">
+      <div class="form-grid">
+        <div class="field"><label>Supabase URL</label><input value="${esc(SUPABASE_URL)}" disabled></div>
+        <div class="field"><label>Signed in as</label><input value="${esc(STATE.profile.full_name)} (${esc(ROLE_LABELS[STATE.profile.role])})" disabled></div>
+      </div>
+      <p style="font-size:12.5px;color:var(--slate-500);margin-top:16px;line-height:1.6;">
+        To change Supabase credentials, edit the <code>SUPABASE_URL</code> and <code>SUPABASE_ANON_KEY</code> constants
+        near the top of the script section of this file and re-deploy <code>index.html</code>.
+      </p>
+    </div></div>`;
+}
+
+/* Expose functions used via inline HTML handlers */
+window.openEmployeeForm = openEmployeeForm;
+window.toggleEmployee = toggleEmployee;
+window.openWarehouseForm = openWarehouseForm;
+window.viewOt = viewOt;
+window.printOt = printOt;
+window.cancelOt = cancelOt;
+window.approveOt = approveOt;
+window.disapproveOt = disapproveOt;
+window.endorseOt = endorseOt;
+window.processOt = processOt;
+window.exportReportCsv = exportReportCsv;
+window.openUserForm = openUserForm;
+window.closeModal = closeModal;
+window.navigate = navigate;
+</script>
+</body>
+</html>
