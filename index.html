@@ -174,6 +174,39 @@ end;
 $$;
 
 -- ============================================================
+-- FUNCTIONS: first-admin bootstrap
+-- Lets the app offer a self-service "Create Administrator" screen the very
+-- first time it's opened, instead of requiring manual SQL to create the
+-- first admin row. Once one ADMIN exists, claim_first_admin refuses to run
+-- again, so it can't be used to create extra admins later (use the in-app
+-- User Management screen for that, as an existing Admin).
+-- ============================================================
+create or replace function bootstrap_admin_exists()
+returns boolean
+language sql
+security definer
+as $$
+  select exists(select 1 from user_profiles where role = 'ADMIN');
+$$;
+grant execute on function bootstrap_admin_exists() to anon, authenticated;
+
+create or replace function claim_first_admin(p_username text, p_full_name text)
+returns void
+language plpgsql
+security definer
+as $$
+begin
+  if exists (select 1 from user_profiles where role = 'ADMIN') then
+    raise exception 'An administrator already exists.';
+  end if;
+  insert into user_profiles (id, username, full_name, role)
+  values (auth.uid(), p_username, p_full_name, 'ADMIN')
+  on conflict (id) do update set role = 'ADMIN', username = excluded.username, full_name = excluded.full_name;
+end;
+$$;
+grant execute on function claim_first_admin(text, text) to authenticated;
+
+-- ============================================================
 -- ROW LEVEL SECURITY
 -- ============================================================
 alter table warehouses enable row level security;
@@ -297,6 +330,17 @@ a{color:inherit;}
     linear-gradient(160deg, var(--navy-950), var(--navy-800));
   padding:20px;
 }
+.auth-shell{
+  min-height:100vh;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  background:
+    radial-gradient(circle at 15% 20%, rgba(245,158,11,.12), transparent 40%),
+    linear-gradient(160deg, var(--navy-950), var(--navy-800));
+  padding:20px;
+}
+.screen-hidden{display:none !important;}
 .login-card{
   width:100%;
   max-width:400px;
@@ -508,7 +552,7 @@ tbody tr:hover{background:var(--slate-50);}
 <body>
 
 <!-- ===================== LOGIN SCREEN ===================== -->
-<div id="loginScreen">
+<div id="loginScreen" class="screen-hidden">
   <div class="login-card">
     <div class="login-brand">
       <div class="mark">S</div>
@@ -533,6 +577,45 @@ tbody tr:hover{background:var(--slate-50);}
     </form>
     <p class="login-hint">Sign in with the username an Administrator gave you (no email needed). Replace <code>SUPABASE_URL</code> and <code>SUPABASE_ANON_KEY</code> at the top of the script, and run the SQL setup block (see file comments) in your Supabase project before signing in.</p>
   </div>
+</div>
+
+<!-- ===================== FIRST-RUN ADMIN SETUP ===================== -->
+<div id="setupScreen" class="auth-shell screen-hidden">
+  <div class="login-card">
+    <div class="login-brand">
+      <div class="mark">S</div>
+      <div>
+        <h1>SYSU OT Management</h1>
+        <p>Create Administrator Account</p>
+      </div>
+    </div>
+    <p style="font-size:12.5px;color:var(--slate-600);margin:14px 0 0;line-height:1.6;">
+      No administrator exists yet. Set one up now — this account gets full access, including User Management, so you can add everyone else afterward.
+    </p>
+    <form id="setupForm">
+      <div class="login-error" id="setupError"></div>
+      <div class="field">
+        <label>Your Full Name</label>
+        <input type="text" id="setupFullName" required placeholder="Anthony Sanchez">
+      </div>
+      <div class="field">
+        <label>Choose a Username</label>
+        <input type="text" id="setupUsername" required placeholder="AnthonySanchez" autocomplete="username">
+      </div>
+      <div class="field">
+        <label>Choose a Password</label>
+        <input type="password" id="setupPassword" required placeholder="Min. 6 characters" autocomplete="new-password">
+      </div>
+      <button type="submit" class="btn btn-amber btn-block" id="setupBtn">
+        <span>Create Administrator Account</span>
+      </button>
+    </form>
+  </div>
+</div>
+
+<!-- ===================== AUTH LOADING SCREEN ===================== -->
+<div id="authLoader" class="auth-shell">
+  <div class="loader" style="width:28px;height:28px;"></div>
 </div>
 
 <!-- ===================== APP SHELL ===================== -->
@@ -596,8 +679,8 @@ tbody tr:hover{background:var(--slate-50);}
    from your Supabase project (Project Settings > API).
    Do NOT put a service-role key here.
 ============================================================ */
-const SUPABASE_URL = "https://djjfagrwxfdtmezclenn.supabase.co";
-const SUPABASE_ANON_KEY = "sb_publishable_JyhLgL5WgMKw1vbTn1iWOQ__trGuH-G";
+const SUPABASE_URL = "YOUR_SUPABASE_URL";
+const SUPABASE_ANON_KEY = "YOUR_SUPABASE_ANON_KEY";
 
 /* Supabase Auth requires an email under the hood. Users sign in with a plain
    username (e.g. "AnthonySanchez") and the app maps it to a hidden internal
@@ -732,6 +815,7 @@ async function afterLogin(user){
   if(!profile.is_active){ toast('Your account has been deactivated.', 'error'); await sb.auth.signOut(); return; }
   STATE.profile = profile;
   $('#loginScreen').style.display='none';
+  $('#setupScreen').style.display='none';
   $('#app').style.display='block';
   $('#sidebarName').textContent = profile.full_name;
   $('#sidebarRole').textContent = ROLE_LABELS[profile.role] || profile.role;
@@ -760,12 +844,75 @@ async function loadMasterData(){
   }
 }
 
-/* Try session restore */
-(async function initAuth(){
-  if(!sb) return;
+/* Try session restore, otherwise decide between the login screen and the
+   first-run "create administrator" screen. */
+(async function boot(){
+  if(!sb){
+    $('#authLoader').classList.add('screen-hidden');
+    $('#loginScreen').classList.remove('screen-hidden');
+    return;
+  }
   const { data:{ session } } = await sb.auth.getSession();
-  if(session && session.user){ await afterLogin(session.user); }
+  if(session && session.user){
+    await afterLogin(session.user);
+    $('#authLoader').classList.add('screen-hidden');
+    return;
+  }
+  let needsSetup = false;
+  try{
+    const { data, error } = await sb.rpc('bootstrap_admin_exists');
+    if(!error) needsSetup = (data === false);
+  }catch(e){ /* rpc missing/unreachable — fall back to normal login */ }
+  $('#authLoader').classList.add('screen-hidden');
+  if(needsSetup){ $('#setupScreen').classList.remove('screen-hidden'); }
+  else{ $('#loginScreen').classList.remove('screen-hidden'); }
 })();
+
+$('#setupForm').addEventListener('submit', async (e)=>{
+  e.preventDefault();
+  if(!requireSb()) return;
+  const fullName = $('#setupFullName').value.trim();
+  const username = $('#setupUsername').value.trim();
+  const password = $('#setupPassword').value;
+  const email = usernameToEmail(username);
+  const errBox = $('#setupError'); errBox.style.display='none';
+  if(!fullName || !username || password.length < 6){
+    errBox.textContent = 'Please fill in all fields (password must be at least 6 characters).';
+    errBox.style.display='block';
+    return;
+  }
+  $('#setupBtn').innerHTML = '<span class="loader"></span>';
+  try{
+    let authUser, session;
+    const signUpRes = await sb.auth.signUp({ email, password });
+    if(signUpRes.error){
+      if(/already registered|already exists/i.test(signUpRes.error.message)){
+        // The auth account may already exist from an earlier attempt (e.g. before
+        // "Confirm email" was disabled) — sign in with it instead.
+        const signInRes = await sb.auth.signInWithPassword({ email, password });
+        if(signInRes.error) throw signInRes.error;
+        authUser = signInRes.data.user; session = signInRes.data.session;
+      } else {
+        throw signUpRes.error;
+      }
+    } else {
+      authUser = signUpRes.data.user; session = signUpRes.data.session;
+    }
+    if(!session){
+      errBox.textContent = 'Account created, but your Supabase project requires email confirmation before sign-in. In Supabase, go to Authentication > Providers > Email and turn OFF "Confirm email", then reload this page and submit this form again with the same username and password.';
+      errBox.style.display = 'block';
+      return;
+    }
+    const { error: claimErr } = await sb.rpc('claim_first_admin', { p_username: username, p_full_name: fullName });
+    if(claimErr) throw claimErr;
+    await afterLogin(authUser);
+  }catch(err){
+    errBox.textContent = friendlyError(err);
+    errBox.style.display = 'block';
+  }finally{
+    $('#setupBtn').innerHTML = '<span>Create Administrator Account</span>';
+  }
+});
 
 /* ============================================================
    NAVIGATION / SIDEBAR
